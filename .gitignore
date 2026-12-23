@@ -45,3 +45,7 @@ plugins/
 .ui_bridge_shots/
 
 .ui_bridge_shots/
+
+.vscode/
+scripts/
+_examples/
