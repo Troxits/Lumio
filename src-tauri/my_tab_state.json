@@ -1,0 +1,19 @@
+{
+  "rules": {
+    "tag_weights": {},
+    "hard_banned_tags": [],
+    "combo_bans": []
+  },
+  "titles": {
+    "101": {
+      "id": "101",
+      "title": "фыв",
+      "tags": [
+        "яяяя"
+      ],
+      "rating": 2.0,
+      "status": null
+    }
+  },
+  "enrichment_cache": {}
+}

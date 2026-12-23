@@ -1,0 +1,68 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+    color: var(--lumio-text, #ffffff);
+    background-color: var(--bg-main, #181818);
+    user-select: none;
+    --accent: #ef4444;
+    --accent-hover: #dc2626;
+    --accent-soft: rgba(239, 68, 68, 0.15);
+    --accent-border: rgba(239, 68, 68, 0.35);
+    --accent-text: #ffffff;
+    --bg-main: #181818;
+    --bg-card: #18181b;
+    --border-color: #3f3f46;
+    --text-main: #ffffff;
+    --text-secondary: #a1a1aa;
+    --lumio-surface: rgba(9, 9, 11, 0.82);
+    --lumio-surface-strong: rgba(9, 9, 11, 0.95);
+    --lumio-text: #f4f4f5;
+    --lumio-text-secondary: #a1a1aa;
+    --lumio-text-muted: #71717a;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+    min-height: 100%;
+    margin: 0;
+}
+
+body {
+    background-color: var(--bg-main, #181818);
+    color: var(--lumio-text, #f4f4f5);
+    font-family: "Quicksand", Inter, system-ui, sans-serif;
+    transition: background-color 0.2s, color 0.2s;
+}
+
+button,
+input {
+    font: inherit;
+}
+
+button {
+    cursor: pointer;
+}
+
+::-webkit-scrollbar {
+    width: 4px;
+    height: 10px;
+}
+::-webkit-scrollbar-track {
+    background-color: rgb(0 0 0 / 40%);
+    border-radius: 100px;
+}
+::-webkit-scrollbar-thumb:vertical {
+    background: rgb(0 0 0 / 100%);
+    border-radius: 100px;
+}
+::-webkit-scrollbar-thumb:horizontal {
+    background: rgb(0 0 0 / 100%);
+    border-radius: 100px;
+}
