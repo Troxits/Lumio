@@ -1,6 +1,8 @@
-License: MIT
-Version: v0.3.0
+
 # Lumio
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-v0.3.0-red.svg)](https://github.com/Troxits/Lumio/releases/tag/v0.3.0)
 
 Desktop media hub built with **Tauri**, **Rust**, **Svelte**, and **TypeScript**, designed around a modular `.plugg` plugin architecture.
 
