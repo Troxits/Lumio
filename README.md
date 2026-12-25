@@ -23,3 +23,10 @@ Desktop media hub built with **Tauri**, **Rust**, **Svelte**, and **TypeScript**
 ```bash
 npm install
 npx tauri dev
+
+## Installing Plugins (v0.3.0 Note)
+
+In this pre-release, automatic one-click installation from the remote registry may fail with a 404 due to an outdated download path. Until `v0.3.1` is out, you can install plugins manually:
+
+1. Download the `.plugg` files from [`Troxits/Lumio-plugins` Releases (`v0.3.0`)](https://github.com/Troxits/Lumio-plugins/releases/tag/v0.3.0).
+2. Open **Lumio** → **Plugin Library** (`#/plugins/catalog`) and add the downloaded files manually (or load the local `registry.json` via the **Source** button).
