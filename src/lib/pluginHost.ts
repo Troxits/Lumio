@@ -1,370 +1,708 @@
-﻿import { invoke } from "@tauri-apps/api/tauri";
-import { writable, get } from "svelte/store";
+import { invoke } from "@tauri-apps/api/tauri";
+import { localLibrary } from "./localLibrary.js";
+import { derived, get, writable } from "svelte/store";
+import { errorText, httpsUrl, playbackMetadata, type ContentFilter, type LibraryRecord, type LibraryStatus, type MediaItem,
+    type PlaybackRequest, type ProviderScope, type RelatedTitle, type StreamSource, type UpcomingRelease } from "./media";
 
-// Ð’ Ð¾Ð±Ñ‹Ñ‡Ð½Ð¾Ð¼ Ð±Ñ€Ð°ÑƒÐ·ÐµÑ€Ðµ (dev Ñ‡ÐµÑ€ÐµÐ· Vite) Ð½ÐµÑ‚ window.__TAURI__.
-// ÐÐµ Ð²Ñ‹Ð¿Ð¸Ð»Ð¸Ð²Ð°ÐµÐ¼ Tauri-Ð²Ñ‹Ð·Ð¾Ð²Ñ‹ â€” Ð´ÐµÐ»Ð°ÐµÐ¼ Ð°ÐºÐºÑƒÑ€Ð°Ñ‚Ð½Ñ‹Ð¹ Ð·Ð°Ð³Ð»ÑƒÑˆÐµÑ‡Ð½Ñ‹Ð¹ fallback,
-// Ñ‡Ñ‚Ð¾Ð±Ñ‹ Ð¿Ñ€Ð¸Ð»Ð¾Ð¶ÐµÐ½Ð¸Ðµ Ð¾Ñ‚ÐºÑ€Ñ‹Ð²Ð°Ð»Ð¾ÑÑŒ Ð¸ Ð¿Ð¾ÐºÐ°Ð·Ñ‹Ð²Ð°Ð»Ð¾ ÑÐºÐµÐ»ÐµÑ‚, Ð° Ð¿Ð»Ð°Ð³Ð¸Ð½Ñ‹ Ð¿Ñ€Ð¾ÑÑ‚Ð¾ Ð½Ðµ Ð°ÐºÑ‚Ð¸Ð²Ð¸Ñ€Ð¾Ð²Ð°Ð»Ð¸ÑÑŒ.
-const isTauri = typeof window !== "undefined" && typeof (window as any).__TAURI__ !== "undefined";
-
-async function safeInvoke(cmd: string, args?: any) {
-  if (!isTauri) {
-    console.warn(`[Lumio dev] window.__TAURI__ Ð¾Ñ‚ÑÑƒÑ‚ÑÑ‚Ð²ÑƒÐµÑ‚ â€” invoke("${cmd}") Ð·Ð°Ð³Ð»ÑƒÑˆÑ‘Ð½`);
-    if (cmd === "list_plugins") return [];
-    if (cmd === "plugin_read_entry") return null;
-    if (cmd === "plugin_fetch") return "";
-    return null;
-  }
-  return invoke(cmd, args);
+function hasTauriIpc() {
+    return typeof window !== "undefined" &&
+        typeof (window as Window & { __TAURI_IPC__?: unknown }).__TAURI_IPC__ === "function";
 }
 
-const intentHandlers = new Map<string, (payload: any) => void | Promise<void>>();
-export const layoutConfigs = writable<Record<string, any>>({});
-
-export interface ExternalPortal {
-    id: string;
-    title: string;
-    badge: string;
-    url: string;
-    domainPattern: string;
-    pageScript: string;
-}
-
-export const externalPortals = writable<ExternalPortal[]>([]);
-
-export function registerIntentHandler(role: string, handler: (payload: any) => void | Promise<void>) {
-    intentHandlers.set(role, handler);
-}
-
-export async function dispatchIntent(role: string, payload: any): Promise<boolean> {
-    const handler = intentHandlers.get(role);
-    if (!handler) {
-        window.dispatchEvent(new CustomEvent("Lumio:missing-plugin", { detail: { role } }));
-        return false;
+async function safeInvoke<T = void>(command: string, args?: Record<string, unknown>): Promise<T> {
+    if (!hasTauriIpc()) {
+        throw new Error("Служба плагинов недоступна. Откройте Lumio в приложении Tauri.");
     }
-    await handler(payload);
-    return true;
+    return invoke<T>(command, args);
+}
+
+// Keep a route's exit behind any in-flight enter, including calls from older plugin packs.
+let windowCommands = Promise.resolve();
+let pendingFullscreen: { on: boolean; request: Promise<void> } | undefined;
+
+export function setPlayerWindowFullscreen(on: boolean): Promise<void> {
+    if (!hasTauriIpc()) return Promise.resolve();
+    if (pendingFullscreen?.on === on) return pendingFullscreen.request;
+    const request = windowCommands.then(async () => {
+        const { appWindow } = await import("@tauri-apps/api/window");
+        await appWindow.setFullscreen(on);
+    });
+    pendingFullscreen = { on, request };
+    windowCommands = request.catch(() => {});
+    const clear = () => {
+        if (pendingFullscreen?.request === request) pendingFullscreen = undefined;
+    };
+    void request.then(clear, clear);
+    return request;
+}
+
+export interface CatalogQuery {
+    search?: string;
+    section: "popular" | "ongoing";
+    status?: "ongoing";
 }
 
 export interface CatalogProvider {
-    getCatalog: (payload: any) => Promise<any[]>;
-    getDetailsMeta: (id: string) => Promise<any>;
-    refreshOngoings: () => Promise<any>;
+    getCatalog(query: CatalogQuery): Promise<MediaItem[]>;
+    getDetailsMeta(id: string, media?: "movie" | "tv"): Promise<MediaItem>;
+    getRelated?(id: string, media?: "movie" | "tv"): Promise<RelatedTitle[]>;
+    getSimilar?(id: string, media?: "movie" | "tv"): Promise<MediaItem[]>;
+    getUpcoming?(id: string): Promise<UpcomingRelease>;
+    refreshOngoings?(): Promise<MediaItem[]>;
 }
 
 export interface StreamProvider {
-    getStreams: (id: string) => Promise<any[]>;
+    prefetch?(id: string): Promise<unknown>;
+    getStreams(id: string, metadata: MediaItem, request: PlaybackRequest): Promise<StreamSource[]>;
 }
 
-export interface NsfwCatalog {
-    title: string;
-    badge: string;
-    getCatalog: (payload: any) => Promise<any[]>;
-    getDetails: (id: string) => Promise<any>;
-    openExternal: (url: string) => Promise<void>;
+interface FeedQuery {
+    page: number;
+    desiredCount: number;
+    excludeIds: Array<string | number>;
+    contentType?: ContentFilter;
 }
 
-export interface LibraryProvider {
-    list: () => Promise<any[]>;
-    upsert: (fields: any) => Promise<any>;
-    remove: (id: string) => Promise<void>;
-    getFiltered: (filter: any) => Promise<any[]>;
+export interface FeedItem {
+    anime: MediaItem;
+    match_score?: number;
+    reason?: string;
 }
 
-export interface PlayerProgress {
-    saveProgress: (id: string, positionSec: number, durationSec: number) => Promise<void>;
-    loadProgress: (id: string) => Promise<{ positionSec: number; durationSec: number; ratio: number } | null>;
+interface AiProvider {
+    generateFeed?(query: FeedQuery): Promise<{ items: FeedItem[]; next_page?: number | null }>;
 }
 
-export interface ReactionProvider {
-    react: (payload: any) => Promise<any>;
-    getStore: () => Promise<any>;
+interface LibraryProvider {
+    list(): Promise<LibraryRecord[]>;
+    upsert(fields: Partial<LibraryRecord>): Promise<LibraryRecord>;
+    remove(id: string): Promise<unknown>;
+    importJson?(text: string): Promise<{ added: number; updated: number; skipped: number; total: number }>;
+    exportJson?(): Promise<string>;
+    getFiltered(filter: { status?: LibraryStatus; search?: string }): Promise<LibraryRecord[]>;
 }
 
-export interface SubtitleProvider {
-    getSubtitles: (id: string, lang?: string) => Promise<string | null>;
+interface PlayerProgress {
+    saveProgress(id: string, positionSec: number, durationSec: number): Promise<void>;
+    loadProgress(id: string): Promise<{ positionSec: number; durationSec: number; ratio: number } | null>;
 }
-
-export const catalogProvider = writable<CatalogProvider | null>(null);
-export const streamProvider = writable<StreamProvider | null>(null);
-export const aiProvider = writable<any>(null);
-export const nsfwCatalog = writable<NsfwCatalog | null>(null);
-export const libraryProvider = writable<LibraryProvider | null>(null);
-export const playerProgress = writable<PlayerProgress | null>(null);
-export const reactionProvider = writable<ReactionProvider | null>(null);
-export const subtitleProvider = writable<SubtitleProvider | null>(null);
-export const features = writable<Record<string, boolean>>({});
-export const enabledFeatures = features;
-
-export const pluginSettings = writable<Record<string, (mount: HTMLElement) => (() => void) | void>>({});
-export const pluginErrors = writable<Record<string, string>>({});
 
 export interface PluginPage {
     id: string;
     pluginId: string;
     title: string;
     badge?: string;
-    action: () => void | Promise<void>;
+    action?: () => void | Promise<void>;
+    render?: SettingsRenderer;
 }
 
-export const pluginPages = writable<Record<string, PluginPage[]>>({});
-const activePluginIds = new Set<string>();
-
-export function registerPluginPage(pluginId: string, page: Omit<PluginPage, "pluginId">) {
-    pluginPages.update((groups) => ({
-        ...groups,
-        [pluginId]: [
-            ...(groups[pluginId] || []).filter((item) => item.id !== page.id),
-            { ...page, pluginId },
-        ],
-    }));
+export interface InstalledPlugin {
+    id: string;
+    name: string;
+    version: string;
+    enabled: boolean;
+    sha256?: string;
 }
 
-export async function activatePlugin(pluginId: string): Promise<void> {
-    const entry = await safeInvoke<any>("plugin_read_entry", { pluginId });
-    if (entry.style) {
-        const styleId = `plugin-style-${pluginId}`;
-        let style = document.getElementById(styleId) as HTMLStyleElement | null;
-        if (!style) {
-            style = document.createElement("style");
-            style.id = styleId;
-            document.head.appendChild(style);
-        }
-        style.textContent = entry.style;
+type Cleanup = () => void;
+type SettingsRenderer = (mount: HTMLElement) => Cleanup | void;
+type IntentHandler = (payload: unknown) => void | Promise<void>;
+type PlayerMessageHandler = (data: Record<string, unknown>) => void;
+type Phase = "activating" | "active" | "disposed";
+
+interface Runtime {
+    plugin: InstalledPlugin;
+    phase: Phase;
+    style?: HTMLStyleElement;
+    theme?: { tokens: Record<string, string>; fade: boolean };
+    catalogs: Map<ProviderScope, CatalogProvider>;
+    streams: Map<ProviderScope, StreamProvider>;
+    library?: LibraryProvider;
+    ai?: AiProvider;
+    progress?: PlayerProgress;
+    reaction?: unknown;
+    subtitles?: unknown;
+    nsfw?: unknown;
+    settings?: SettingsRenderer;
+    pages: Map<string, PluginPage>;
+    layouts: Map<string, unknown>;
+    features: Set<string>;
+    intents: Map<string, IntentHandler>;
+    messages: Set<PlayerMessageHandler>;
+    cleanups: Set<Cleanup>;
+}
+
+export interface ProviderEntry<T> {
+    key: string;
+    pluginId: string;
+    name: string;
+    scope: ProviderScope;
+    provider: T;
+}
+
+export interface PlayerPresence {
+    title: string;
+    episode: number;
+    total: number;
+    nsfw: boolean;
+}
+const playerPresence = writable<PlayerPresence | null>(null);
+export function publishPlayerPresence(value: PlayerPresence | null) { playerPresence.set(value); }
+
+const instances = new Map<string, Runtime>();
+const activeRuntimes = writable<Runtime[]>([]);
+export const pluginErrors = writable<Record<string, string>>({});
+export const pluginsLoading = writable(true);
+
+const themePreferenceKey = "lumio:theme-plugin";
+let preferredTheme = "";
+let themeLoaded = false;
+let appliedTheme: Runtime["theme"];
+const themeTokens = new Set([
+    "--bg-main", "--lumio-card", "--lumio-outline", "--accent", "--accent-hover",
+    "--accent-soft", "--accent-border", "--accent-text", "--accent-hover-text", "--lumio-fade-background", "--lumio-fade-secondary", "--lumio-fade-first",
+]);
+
+function preferTheme(id: string) {
+    preferredTheme = id;
+    themeLoaded = true;
+    try { localStorage.setItem(themePreferenceKey, id); } catch { /* Session selection still works. */ }
+}
+
+function applyRegisteredTheme() {
+    if (!themeLoaded) {
+        try { preferredTheme = localStorage.getItem(themePreferenceKey) || ""; } catch { /* Storage is optional. */ }
+        themeLoaded = true;
     }
-    if (!entry.index) throw new Error("index.js Ð¾Ñ‚ÑÑƒÑ‚ÑÑ‚Ð²ÑƒÐµÑ‚ Ð² Ð°Ñ€Ñ…Ð¸Ð²Ðµ Ð¿Ð»Ð°Ð³Ð¸Ð½Ð°");
+    const candidates = [...instances.values()].filter((runtime) => runtime.theme);
+    const theme = (candidates.find((runtime) => runtime.plugin.id === preferredTheme) ?? candidates.at(-1))?.theme;
+    if (theme === appliedTheme) return;
+    appliedTheme = theme;
+    const root = document.documentElement;
+    for (const token of themeTokens) {
+        const value = theme?.tokens[token === "--accent-hover-text" ? "--accent-text" : token];
+        if (value) root.style.setProperty(token, value);
+        else root.style.removeProperty(token);
+    }
+    root.classList.toggle("lumio-theme-fade", theme?.fade === true);
+}
 
-    activePluginIds.add(pluginId);
-    const pluginGlobal = LumioAPI as any;
-    pluginGlobal.__activePluginId = pluginId;
+function publish() {
+    applyRegisteredTheme();
+    activeRuntimes.set([...instances.values()].sort((a, b) => a.plugin.id.localeCompare(b.plugin.id)));
+}
+
+function entry<T>(runtime: Runtime, scope: ProviderScope, provider: T): ProviderEntry<T> {
+    const { id, name } = runtime.plugin;
+    return { key: id + ":" + scope, pluginId: id, name, scope, provider };
+}
+
+export const catalogs = derived(activeRuntimes, (runtimes) =>
+    runtimes.flatMap((runtime) => [...runtime.catalogs].map(([scope, provider]) => entry(runtime, scope, provider)))
+);
+export const streamProviders = derived(activeRuntimes, (runtimes) =>
+    runtimes.flatMap((runtime) => [...runtime.streams].map(([scope, provider]) => entry(runtime, scope, provider)))
+);
+export const libraryProviders = derived(activeRuntimes, (runtimes) =>
+    [{ key: "local-db:other", pluginId: "local-db", name: "Локальная библиотека", scope: "other" as const, provider: localLibrary as LibraryProvider },
+        ...runtimes.flatMap((runtime) => runtime.library ? [entry(runtime, "other", runtime.library)] : [])]
+);
+export const selectedLibraryKey = writable("");
+export const activeLibrary = derived([libraryProviders, selectedLibraryKey], ([entries, key]) =>
+    entries.find((entry) => entry.key === key) ?? entries[0]
+);
+export const feedProviders = derived(activeRuntimes, (runtimes) =>
+    runtimes.flatMap((runtime) => typeof runtime.ai?.generateFeed === "function"
+        ? [entry(runtime, "other", runtime.ai)] : [])
+);
+export const pluginPages = derived(activeRuntimes, (runtimes) => runtimes.flatMap((runtime) => [...runtime.pages.values()]));
+export const pluginSettings = derived(activeRuntimes, (runtimes) => Object.fromEntries(
+    runtimes.flatMap((runtime) => runtime.settings ? [[runtime.plugin.id, runtime.settings] as const] : [])
+));
+
+function report(id: string, error: unknown) {
+    pluginErrors.update((errors) => ({ ...errors, [id]: errorText(error) }));
+}
+
+function clearError(id: string) {
+    pluginErrors.update((errors) => {
+        if (!Object.hasOwn(errors, id)) return errors;
+        const copy = { ...errors };
+        delete copy[id];
+        return copy;
+    });
+}
+
+function track(runtime: Runtime, callback: Cleanup): Cleanup {
+    let pending = true;
+    const cleanup = () => {
+        if (!pending) return;
+        pending = false;
+        runtime.cleanups.delete(cleanup);
+        callback();
+    };
+    runtime.cleanups.add(cleanup);
+    return cleanup;
+}
+
+function dispose(runtime: Runtime) {
+    runtime.phase = "disposed";
+    for (const cleanup of [...runtime.cleanups].reverse()) {
+        try {
+            cleanup();
+        } catch (error) {
+            console.error("Ошибка завершения плагина", runtime.plugin.id, error);
+        }
+    }
+    runtime.messages.clear();
+    runtime.style?.remove();
+}
+
+function deactivate(id: string) {
+    if (id === "discord-rpc") void safeInvoke("discord_presence", { clientId: null, details: null }).catch(() => {});
+    const runtime = instances.get(id);
+    if (!runtime) return;
+    instances.delete(id);
+    dispose(runtime);
+    publish();
+}
+
+function ensureAvailable(runtime: Runtime) {
+    if (runtime.phase === "disposed") throw new Error("Плагин отключён: " + runtime.plugin.name);
+}
+
+function scopeFor(id: string): ProviderScope {
+    if (id === "catalog" || id === "kodik-player") return "anime";
+    if (id === "series-catalog" || id === "series-player") return "series";
+    return "other";
+}
+
+interface FetchOptions {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+}
+
+function createPluginApi(runtime: Runtime) {
+    const id = runtime.plugin.id;
+    function register(fn: () => void) {
+        ensureAvailable(runtime);
+        fn();
+        if (runtime.phase === "active") publish();
+    }
+    function command<T = void>(name: string, args: Record<string, unknown>) {
+        ensureAvailable(runtime);
+        return safeInvoke<T>(name, args);
+    }
+    return {
+        setTheme(tokens: Record<string, string>, fade = false, select = false) {
+            register(() => {
+                runtime.theme = { tokens, fade };
+                if (select) preferTheme(id);
+            });
+        },
+        enableFeature(feature: string) { register(() => runtime.features.add(feature)); },
+        registerCatalogProvider(provider: CatalogProvider, scope = scopeFor(id)) {
+            register(() => runtime.catalogs.set(scope, provider));
+        },
+        registerStreamProvider(provider: StreamProvider, scope = scopeFor(id)) {
+            register(() => runtime.streams.set(scope, provider));
+        },
+        registerAiProvider(provider: AiProvider) { register(() => { runtime.ai = provider; }); },
+        registerLibraryProvider(provider: LibraryProvider) { register(() => { runtime.library = provider; }); },
+        registerPlayerProgress(provider: PlayerProgress) { register(() => { runtime.progress = provider; }); },
+        registerReactionProvider(provider: unknown) { register(() => { runtime.reaction = provider; }); },
+        registerSubtitleProvider(provider: unknown) { register(() => { runtime.subtitles = provider; }); },
+        registerNsfwCatalog(provider: unknown) { register(() => { runtime.nsfw = provider; }); },
+        async fetch(url: string, options: FetchOptions = {}) {
+            const body = typeof options.body === "string" ? options.body :
+                options.body == null ? null : JSON.stringify(options.body);
+            const text = await command<string>("plugin_fetch", {
+                pluginId: id, url, method: options.method || "GET", headers: options.headers || null, body,
+            });
+            return { ok: true, status: 200, text: async () => text, json: async () => JSON.parse(text) };
+        },
+        storage: {
+            async get(pluginId: string, key: string) {
+                ensureAvailable(runtime);
+                if (pluginId !== id) {
+                    throw new Error("Чужое хранилище недоступно.");
+                }
+                const raw = localStorage.getItem("plugin:" + pluginId + ":" + key);
+                return raw ? JSON.parse(raw) : null;
+            },
+            async set(pluginId: string, key: string, value: unknown) {
+                ensureAvailable(runtime);
+                if (pluginId !== id) throw new Error("Чужое хранилище недоступно.");
+                localStorage.setItem("plugin:" + pluginId + ":" + key, JSON.stringify(value));
+            },
+        },
+        subscribePlayerPresence(handler: (value: PlayerPresence | null) => void) {
+            ensureAvailable(runtime);
+            if (id !== "discord-rpc") throw new Error("Состояние плеера недоступно.");
+            return track(runtime, playerPresence.subscribe(handler));
+        },
+        setDiscordPresence(clientId: string | null, details: string | null) {
+            if (id !== "discord-rpc") throw new Error("Discord RPC недоступен.");
+            return command("discord_presence", { clientId, details });
+        },
+        async getWatching() {
+            ensureAvailable(runtime);
+            if (id !== "release-tracker") throw new Error("Библиотека недоступна.");
+            const records = await localLibrary.list() as LibraryRecord[];
+            return records.filter((record) => record.status === "watching");
+        },
+        async getUpcoming(record: LibraryRecord) {
+            ensureAvailable(runtime);
+            if (id !== "release-tracker") throw new Error("Библиотека недоступна.");
+            const type = record.type === "series" || String(record.id).startsWith("tmdb:tv:") ? "series" : "anime";
+            const provider = get(catalogs).find((entry) => entry.scope === type)?.provider;
+            if (type === "anime" && (record.type === "movie" || !/^\d+$/.test(String(record.shikimori_id || record.id)))) return {};
+            if (!provider?.getUpcoming) throw new Error("Провайдер расписания недоступен.");
+            return provider.getUpcoming(String(type === "anime" ? record.shikimori_id || record.id : record.id));
+        },
+        registerPluginPage(page: Omit<PluginPage, "pluginId">) {
+            register(() => runtime.pages.set(page.id, {
+                ...page,
+                pluginId: id,
+                action: page.action ? () => { ensureAvailable(runtime); return page.action?.(); } : undefined,
+                render: page.render ? (mount) => {
+                    ensureAvailable(runtime);
+                    const cleanup = page.render?.(mount);
+                    return cleanup ? track(runtime, cleanup) : undefined;
+                } : undefined,
+            }));
+        },
+        mountSettings(render: SettingsRenderer) {
+            register(() => {
+                runtime.settings = (mount) => {
+                    ensureAvailable(runtime);
+                    const cleanup = render(mount);
+                    return cleanup ? track(runtime, cleanup) : undefined;
+                };
+            });
+        },
+        registerIntentHandler(role: string, handler: IntentHandler) {
+            register(() => runtime.intents.set(role, handler));
+        },
+        dispatchIntent(role: string, payload: unknown) {
+            ensureAvailable(runtime);
+            return dispatchIntent(role, payload, id);
+        },
+        setLayoutConfig(pageId: string, config: unknown) {
+            register(() => runtime.layouts.set(pageId, config));
+        },
+        openUrl(url: string) { return command("plugin_open_url", { pluginId: id, url }); },
+        onPlayerMessage(handler: PlayerMessageHandler): Cleanup {
+            ensureAvailable(runtime);
+            runtime.messages.add(handler);
+            return () => { runtime.messages.delete(handler); };
+        },
+        onDispose(cleanup: Cleanup): Cleanup {
+            ensureAvailable(runtime);
+            return track(runtime, cleanup);
+        },
+        async fullscreen(on: boolean) {
+            ensureAvailable(runtime);
+            if (runtime.phase === "active") await setPlayerWindowFullscreen(on);
+        },
+    };
+}
+
+export async function dispatchIntent(role: string, payload: unknown, pluginId: string): Promise<boolean> {
+    const handler = instances.get(pluginId)?.intents.get(role);
+    if (!handler) return false;
+    await handler(payload);
+    return true;
+}
+
+async function loadApprovedScript(index: string, api: ReturnType<typeof createPluginApi>) {
+    // Rust approves the exact manifest, script and style before returning the entry.
+    // The main realm is reserved for these first-party DOM plugins.
+    const host = window as Window & {
+        __lumioLoadApprovedPlugin?: (setup: (api: ReturnType<typeof createPluginApi>) => unknown) => void;
+    };
+    const blob = new Blob(["window.__lumioLoadApprovedPlugin(function (LumioAPI) {\n", index, "\n});"], {
+        type: "text/javascript",
+    });
+    const url = URL.createObjectURL(blob);
+    const script = document.createElement("script");
+    script.src = url;
+    let setup: Parameters<NonNullable<typeof host.__lumioLoadApprovedPlugin>>[0] | undefined;
+    host.__lumioLoadApprovedPlugin = (callback) => { setup = callback; };
     try {
-        const executor = new Function("LumioAPI", entry.index);
-        executor(pluginGlobal);
-        pluginErrors.update((value) => ({ ...value, [pluginId]: "" }));
+        await new Promise<void>((resolve, reject) => {
+            script.onload = () => resolve();
+            script.onerror = () => reject(new Error("Не удалось загрузить утверждённый скрипт плагина."));
+            document.head.appendChild(script);
+        });
+    } finally {
+        delete host.__lumioLoadApprovedPlugin;
+        script.remove();
+        URL.revokeObjectURL(url);
+    }
+    if (!setup) throw new Error("Скрипт плагина не зарегистрирован.");
+    await setup(api);
+}
+
+async function startPlugin(plugin: InstalledPlugin, selectTheme: boolean) {
+    const runtime: Runtime = {
+        plugin, phase: "activating", catalogs: new Map(), streams: new Map(), intents: new Map(),
+        pages: new Map(), layouts: new Map(), features: new Set(),
+        messages: new Set(), cleanups: new Set(),
+    };
+    try {
+        const { index, style } = await safeInvoke<{ index: string | null; style: string | null }>(
+            "plugin_read_entry", { pluginId: plugin.id },
+        );
+        if (!index) throw new Error("В архиве плагина отсутствует index.js.");
+        await loadApprovedScript(index, createPluginApi(runtime));
+        if (style) {
+            runtime.style = document.createElement("style");
+            runtime.style.dataset.pluginId = plugin.id;
+            runtime.style.textContent = style;
+            document.head.appendChild(runtime.style);
+        }
+        runtime.phase = "active";
+        instances.set(plugin.id, runtime);
+        if (selectTheme && runtime.theme) preferTheme(plugin.id);
+        clearError(plugin.id);
+        publish();
     } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        pluginErrors.update((value) => ({ ...value, [pluginId]: message }));
+        dispose(runtime);
+        report(plugin.id, error);
         throw error;
     }
 }
 
-export async function activateEnabledPlugins(): Promise<void> {
-    catalogProvider.set(null);
-    streamProvider.set(null);
-    aiProvider.set(null);
-    nsfwCatalog.set(null);
-    libraryProvider.set(null);
-    playerProgress.set(null);
-    reactionProvider.set(null);
-    subtitleProvider.set(null);
-    externalPortals.set([]);
-    intentHandlers.clear();
-    layoutConfigs.set({});
-    features.set({});
-    pluginSettings.set({});
-    pluginPages.set({});
-    const plugins = await listPlugins();
-    for (const plugin of plugins) {
-        if (plugin.enabled) {
-            try {
-                await activatePlugin(plugin.id);
-            } catch (_) {}
-        }
-    }
-}
-
-export async function installPlugg(path: string) {
-    const result = await safeInvoke<any>("install_plugg", { path });
-    if (result?.id) await activatePlugin(result.id);
+let pluginOperations: Promise<unknown> = Promise.resolve();
+function runPluginOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = pluginOperations.then(operation);
+    pluginOperations = result.catch(() => {});
     return result;
 }
 
-export async function listPlugins() {
-    return safeInvoke<any[]>("list_plugins");
+export function listPlugins() {
+    return safeInvoke<InstalledPlugin[]>("list_plugins");
 }
 
-export async function togglePlugin(pluginId: string, enabled: boolean) {
-    return safeInvoke("toggle_plugin", { pluginId, enabled });
-}
-
-export async function uninstallPlugg(pluginId: string) {
-    return safeInvoke("uninstall_plugg", { pluginId });
-}
-
-export const LumioAPI = {
-    enableFeature(feature: string) {
-        features.update((value) => ({ ...value, [feature]: true }));
-    },
-    registerCatalogProvider(provider: CatalogProvider) {
-        catalogProvider.set(provider);
-    },
-    registerStreamProvider(provider: StreamProvider) {
-        streamProvider.set(provider);
-    },
-    registerAiProvider(provider: any) {
-        aiProvider.set(provider);
-    },
-    registerLibraryProvider(provider: LibraryProvider) {
-        libraryProvider.set(provider);
-    },
-    registerPlayerProgress(provider: PlayerProgress) {
-        playerProgress.set(provider);
-    },
-    registerReactionProvider(provider: ReactionProvider) {
-        reactionProvider.set(provider);
-    },
-    registerSubtitleProvider(provider: SubtitleProvider) {
-        subtitleProvider.set(provider);
-    },
-    registerNsfwCatalog(provider: NsfwCatalog) {
-        nsfwCatalog.set(provider);
-    },
-    registerWebviewHelper(domain: string, script: string) {
-        const id = (LumioAPI as any).__activePluginId || "active";
-        return safeInvoke("plugin_register_webview_helper", { pluginId: id, domain, script });
-    },
-    setHostRules(rules: string[]) {
-        const id = (LumioAPI as any).__activePluginId || "active";
-        return safeInvoke("plugin_set_host_rules", { pluginId: id, rules });
-    },
-    async fetch(url: string, options: any = {}) {
-        const activeId = (LumioAPI as any).__activePluginId || "active";
-        const pluginId = options.pluginId || activeId;
-        const body =
-            typeof options.body === "string"
-                ? options.body
-                : options.body
-                  ? JSON.stringify(options.body)
-                  : undefined;
-        const text = await safeInvoke<string>("plugin_fetch", {
-            pluginId,
-            url,
-            method: options.method || "GET",
-            headers: options.headers || null,
-            body: body || null,
-        });
-        return {
-            ok: true,
-            status: 200,
-            text: async () => text,
-            json: async () => JSON.parse(text),
-        };
-    },
-    storage: {
-        async get(pluginId: string, key: string) {
-            const raw = localStorage.getItem(`plugin:${pluginId}:${key}`);
-            return raw ? JSON.parse(raw) : null;
-        },
-        async set(pluginId: string, key: string, value: any) {
-            localStorage.setItem(`plugin:${pluginId}:${key}`, JSON.stringify(value));
-        },
-    },
-    registerPluginPage(page: Omit<PluginPage, "pluginId">) {
-        const pluginId = (LumioAPI as any).__activePluginId || "active";
-        registerPluginPage(pluginId, page);
-    },
-    mountSettings(renderFn: (mount: HTMLElement) => (() => void) | void) {
-        const id = (LumioAPI as any).__activePluginId || "active";
-        pluginSettings.update((value) => ({ ...value, [id]: renderFn }));
-    },
-    openWindow(winId: string, url: string, title: string) {
-        return safeInvoke("plugin_open_window", { winId, url, title });
-    },
-    registerIntentHandler,
-    dispatchIntent,
-    setLayoutConfig(pageId: string, config: any) {
-        layoutConfigs.update((value) => ({ ...value, [pageId]: config }));
-    },
-    registerExternalPortal(portal: ExternalPortal) {
-        externalPortals.update((portals) => {
-            const withoutDuplicate = portals.filter((item) => item.id !== portal.id);
-            return [...withoutDuplicate, portal];
-        });
-        safeInvoke("plugin_register_webview_helper", {
-            pluginId: portal.id,
-            domain: portal.domainPattern,
-            script: portal.pageScript,
-        });
-    },
-    openUrl(url: string) {
-        return safeInvoke("plugin_open_url", { url });
-    },
-    onPlayerMessage,
-    fullscreen,
-};
-
-export function activeCatalog() {
-    return get(catalogProvider);
-}
-export function activeStream() {
-    return get(streamProvider);
-}
-export function activeAi() {
-    return get(aiProvider);
-}
-export function activeLibrary() {
-    return get(libraryProvider);
-}
-export function activeProgress() {
-    return get(playerProgress);
-}
-export function activeReaction() {
-    return get(reactionProvider);
-}
-export function activeSubtitles() {
-    return get(subtitleProvider);
-}
-
-const playerMessageHandlers = new Set<(data: any) => void>();
-let playerMessageListening = false;
-export let playerMessageDevLog = false;
-export function setPlayerMessageDevLog(enabled: boolean) {
-    playerMessageDevLog = enabled;
-}
-
-function ensurePlayerMessageListening() {
-    if (playerMessageListening) return;
-    playerMessageListening = true;
-    window.addEventListener("message", (e: MessageEvent) => {
-        const raw = e.data;
-        if (raw == null) return;
-        let data: any = raw;
-        if (typeof raw === "string") {
-            const trimmed = raw.trim();
-            if (!trimmed || trimmed === "[object Object]") return;
-            if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-                try {
-                    data = JSON.parse(trimmed);
-                } catch (_) {
-                    return;
-                }
-            } else {
-                return;
-            }
+async function startMissing(plugins: InstalledPlugin[], selectTheme = false) {
+    const failures: string[] = [];
+    for (const plugin of plugins) {
+        if (!plugin.enabled || instances.has(plugin.id)) continue;
+        try {
+            await startPlugin(plugin, selectTheme);
+        } catch (error) {
+            failures.push(plugin.name + ": " + errorText(error));
         }
-        if (typeof data !== "object") return;
-        if (playerMessageDevLog) {
-            try {
-                console.debug("[player-message]", e.origin, data);
-            } catch (_) {}
-        }
-        for (const cb of playerMessageHandlers) {
-            try {
-                cb(data);
-            } catch (_) {}
+    }
+    if (failures.length) throw new Error(failures.join("\n"));
+}
+
+export function activateEnabledPlugins() {
+    return runPluginOperation(async () => {
+        try {
+            const plugins = await listPlugins();
+            const enabled = new Set(plugins.filter((plugin) => plugin.enabled).map((plugin) => plugin.id));
+            for (const id of instances.keys()) if (!enabled.has(id)) deactivate(id);
+            await startMissing(plugins);
+        } finally {
+            pluginsLoading.set(false);
         }
     });
 }
 
-export function onPlayerMessage(cb: (data: any) => void): () => void {
-    ensurePlayerMessageListening();
-    playerMessageHandlers.add(cb);
-    return () => playerMessageHandlers.delete(cb);
+export interface PluginCatalogEntry {
+    id: string;
+    name: string;
+    version: string;
+    description: string;
+    category: string;
+    sha256: string;
+    url: string;
+    contentSha256?: string;
+    author?: string | null;
+    sizeBytes?: number | null;
+    longDescription?: string | null;
+    allowedDomains?: string[] | null;
+    capabilities?: string[] | null;
+    storeCategory?: string | null;
+    nsfw?: boolean | null;
 }
 
-export async function fullscreen(on: boolean) {
-    try {
-        const { appWindow } = await import("@tauri-apps/api/window");
-        await appWindow.setFullscreen(on);
-    } catch (_) {}
+export function loadPluginCatalog(source: string) {
+    return safeInvoke<PluginCatalogEntry[]>("load_plugin_catalog", { source });
 }
 
+export function installCatalogPlugin(source: string, entry: PluginCatalogEntry) {
+    return runPluginOperation(async () => {
+        const plugin = await safeInvoke<InstalledPlugin>("install_catalog_plugin", { source, pluginId: entry.id, sha256: entry.sha256 });
+        deactivate(plugin.id);
+        await startMissing([plugin], true);
+        return plugin;
+    });
+}
+
+export function installPlugg(path: string) {
+    return runPluginOperation(async () => {
+        const plugin = await safeInvoke<InstalledPlugin>("install_plugg", { path });
+        deactivate(plugin.id);
+        try {
+            await startMissing([plugin], true);
+        } catch (error) {
+            throw new Error("Пакет установлен, но не запустился. " + errorText(error));
+        }
+        return plugin;
+    });
+}
+
+export function importPluginsFolder(path: string) {
+    return runPluginOperation(async () => {
+        const plugins = await safeInvoke<InstalledPlugin[]>("import_plugins_folder_command", { path });
+        for (const plugin of plugins) deactivate(plugin.id);
+        await startMissing(plugins);
+        return plugins;
+    });
+}
+
+export function togglePlugin(plugin: InstalledPlugin, enabled: boolean) {
+    return runPluginOperation(async () => {
+        await safeInvoke("toggle_plugin", { pluginId: plugin.id, enabled });
+        if (enabled) await startMissing([{ ...plugin, enabled }], true);
+        else {
+            deactivate(plugin.id);
+            clearError(plugin.id);
+        }
+    });
+}
+
+export function uninstallPlugg(pluginId: string) {
+    return runPluginOperation(async () => {
+        await safeInvoke("uninstall_plugg", { pluginId });
+        deactivate(pluginId);
+        clearError(pluginId);
+    });
+}
+
+export function resolveStreams(provider: StreamProvider, request: PlaybackRequest) {
+    return provider.getStreams(request.id, playbackMetadata(request), request);
+}
+
+function messageData(raw: unknown): Record<string, unknown> | null {
+    if (typeof raw === "string") {
+        try {
+            raw = JSON.parse(raw);
+        } catch {
+            return null;
+        }
+    }
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+}
+
+function iframeFullscreen(data: Record<string, unknown>): boolean | undefined {
+    const event = data.key || data.event || data.type;
+    if (event === "kodik_player_enter_fullscreen") return true;
+    if (event === "kodik_player_exit_fullscreen") return false;
+    if ((event === "fullscreen" || event === "fullscreenchange") && typeof data.fullscreen === "boolean") {
+        return data.fullscreen;
+    }
+}
+
+export type FramePlaybackEvent = { type: "play" | "pause" | "ended" } |
+    { type: "time" | "duration"; seconds: number };
+
+export function sendKodikCommand(frame: HTMLIFrameElement, method: "play" | "pause" | "seek", seconds?: number) {
+    const url = httpsUrl(frame.src);
+    if (!url || !frame.contentWindow) return;
+    frame.contentWindow.postMessage({ key: "kodik_player_api", value: { method, seconds } }, new URL(url).origin);
+}
+
+function kodikPlaybackEvent(data: Record<string, unknown>): FramePlaybackEvent | undefined {
+    const event = data.key || data.event || data.type;
+    if (event === "kodik_player_play" || event === "kodik_player_video_started") return { type: "play" };
+    if (event === "kodik_player_pause") return { type: "pause" };
+    if (event === "kodik_player_video_ended") return { type: "ended" };
+    const seconds = Number(data.value ?? data.timecode ?? data.seconds);
+    if (!Number.isFinite(seconds) || seconds < 0) return;
+    if (event === "kodik_player_time_update" || event === "kodik_player_time" || event === "kodik_player_seek") return { type: "time", seconds };
+    if (event === "kodik_player_duration_update") return { type: "duration", seconds };
+}
+
+interface PlayerFrameBinding {
+    pluginId: string;
+    url: string;
+    episode?: number;
+    onEpisodeChange?: (episode: number) => void;
+    onPlaybackEvent?: (event: FramePlaybackEvent) => void;
+    onFullscreenChange?: (on: boolean, frame: HTMLIFrameElement) => void;
+}
+
+export function bindPlayerFrame(frame: HTMLIFrameElement, binding: PlayerFrameBinding) {
+    function listen({ pluginId, url, episode, onEpisodeChange, onFullscreenChange, onPlaybackEvent }: PlayerFrameBinding): Cleanup {
+        const runtime = instances.get(pluginId);
+        const approved = httpsUrl(url);
+        if (!runtime || !approved) return () => {};
+        const origin = new URL(approved).origin;
+        let fullscreen = false;
+        let confirmedEpisode = false;
+        let ended = false;
+        const startedAt = performance.now();
+        const handler = (event: MessageEvent) => {
+            if (event.origin !== origin || !frame.contentWindow || event.source !== frame.contentWindow) return;
+            const data = messageData(event.data);
+            if (!data) return;
+            const next = iframeFullscreen(data);
+            if (next !== undefined) {
+                fullscreen = next;
+                onFullscreenChange?.(next, frame);
+            }
+            if (pluginId === "kodik-player") {
+                const playback = kodikPlaybackEvent(data);
+                if (playback?.type === "ended") {
+                    if (!ended) onPlaybackEvent?.(playback);
+                    ended = true;
+                } else if (playback) {
+                    if (playback.type === "play") ended = false;
+                    onPlaybackEvent?.(playback);
+                }
+                const event = data.key || data.event || data.type;
+                const value = typeof data.value === "object" && data.value
+                    ? (data.value as { episode?: unknown }).episode : data.value;
+                const reported = Number(data.episode ?? value);
+                if ((event === "episode" || event === "kodik_player_current_episode") &&
+                    Number.isSafeInteger(reported) && reported > 0) {
+                    if (reported === episode) confirmedEpisode = true;
+                    // Ignore a default episode announced during iframe initialization.
+                    else if (event === "episode" || confirmedEpisode ||
+                        (document.activeElement === frame && performance.now() - startedAt > 1500)) {
+                        onEpisodeChange?.(reported);
+                    }
+                }
+            }
+            for (const cb of runtime.messages) {
+                try {
+                    cb(data);
+                } catch (error) {
+                    report(pluginId, error);
+                }
+            }
+        };
+        window.addEventListener("message", handler);
+        return track(runtime, () => {
+            window.removeEventListener("message", handler);
+            if (fullscreen) onFullscreenChange?.(false, frame);
+        });
+    }
+    let cleanup = listen(binding);
+    return {
+        update(next: PlayerFrameBinding) {
+            if (next.pluginId === binding.pluginId && next.url === binding.url &&
+                next.episode === binding.episode && next.onEpisodeChange === binding.onEpisodeChange &&
+                next.onFullscreenChange === binding.onFullscreenChange && next.onPlaybackEvent === binding.onPlaybackEvent) return;
+            cleanup();
+            binding = next;
+            cleanup = listen(binding);
+        },
+        destroy() { cleanup(); },
+    };
+}

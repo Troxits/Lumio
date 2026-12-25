@@ -3,6 +3,7 @@
 @tailwind utilities;
 
 :root {
+    color-scheme: dark;
     color: var(--lumio-text, #ffffff);
     background-color: var(--bg-main, #181818);
     user-select: none;
@@ -10,9 +11,11 @@
     --accent-hover: #dc2626;
     --accent-soft: rgba(239, 68, 68, 0.15);
     --accent-border: rgba(239, 68, 68, 0.35);
-    --accent-text: #ffffff;
+    --accent-text: #09090b;
+    --on-accent: var(--accent-text);
+    --on-accent-hover: var(--accent-hover-text, #ffffff);
     --bg-main: #181818;
-    --bg-card: #18181b;
+    --bg-card: var(--lumio-card);
     --border-color: #3f3f46;
     --text-main: #ffffff;
     --text-secondary: #a1a1aa;
@@ -50,6 +53,15 @@ button {
     cursor: pointer;
 }
 
+@layer base {
+    select,
+    select option {
+        color-scheme: dark;
+        background-color: var(--bg-card, #18181b);
+        color: var(--lumio-text, #f4f4f5);
+    }
+}
+
 ::-webkit-scrollbar {
     width: 4px;
     height: 10px;
@@ -65,4 +77,40 @@ button {
 ::-webkit-scrollbar-thumb:horizontal {
     background: rgb(0 0 0 / 100%);
     border-radius: 100px;
+}
+
+/* The window canvas and the interactive surfaces have separate tokens. */
+:root {
+    --lumio-card: #18181b;
+    --lumio-outline: #71717a;
+}
+
+.lumio-surface-card {
+    background-color: var(--lumio-card);
+    border-color: var(--lumio-outline);
+}
+
+.lumio-nav-button {
+    border: 2px solid var(--lumio-outline);
+    color: var(--lumio-text);
+}
+
+.lumio-nav-button:hover,
+.lumio-nav-button[aria-current="page"],
+.lumio-nav-button[aria-expanded="true"] {
+    border-color: var(--accent);
+    background-color: var(--accent-soft);
+}
+
+.lumio-nav-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.bg-accent { color: var(--on-accent); }
+
+.bg-accent:hover,
+.accent-btn:hover,
+.lumio-plugin .lumio-plugin-button-primary:hover:not(:disabled) {
+    color: var(--on-accent-hover);
 }

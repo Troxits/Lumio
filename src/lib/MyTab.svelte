@@ -1,27 +1,87 @@
 <script lang="ts">
-    // Clean MyTab route - plugin slots for feed, library, weights, etc.
+    import { onDestroy } from "svelte";
+    import { uniqueTitles } from "./libraryIdentity.js";
+    import MediaCard from "./MediaCard.svelte";
+    import ContentSwitch from "./ContentSwitch.svelte";
+    import { activeLibrary, pluginsLoading } from "./pluginHost";
+    import { recentTitles } from "./recentTitles";
+    import { errorText, matchesContent, watchPath, type ContentFilter, type LibraryRecord } from "./media";
+
+    let content: ContentFilter = "all";
+    const history = recentTitles();
+    let visibleCount = 18;
+    let libraryRequestId = 0;
+    let watching: LibraryRecord[] = [];
+    let watchingError = "";
+    let watchingLoading = false;
+    let libraryProvider: (typeof $activeLibrary)["provider"] | undefined;
+
+    $: visibleItems = history.filter((item) => matchesContent(item, content));
+    $: visibleWatching = watching.filter((item) => matchesContent(item, content));
+    $: if ($activeLibrary?.provider !== libraryProvider) {
+        libraryProvider = $activeLibrary?.provider;
+        void loadWatching(libraryProvider);
+    }
+
+    async function loadWatching(provider = libraryProvider) {
+        const id = ++libraryRequestId;
+        watching = [];
+        watchingError = "";
+        watchingLoading = Boolean(provider);
+        if (!provider) return;
+        try {
+            const records = await provider.list();
+            if (id === libraryRequestId) watching = uniqueTitles(records).filter((item) => item.status === "watching");
+        } catch (reason) {
+            if (id === libraryRequestId) watchingError = errorText(reason);
+        } finally {
+            if (id === libraryRequestId) watchingLoading = false;
+        }
+    }
+
+    onDestroy(() => { libraryRequestId++; });
 </script>
 
-<div data-slot="plugin-slot" class="min-h-screen">
-    <!-- Header slot -->
-    <header data-slot="header" class="mb-6"></header>
+<main class="mx-auto max-w-screen-xl space-y-6 p-4 sm:p-8" data-slot="plugin-slot">
+    <h1 class="text-2xl font-bold" data-slot="header">Моя лента</h1>
+    <ContentSwitch bind:value={content} />
 
-    <!-- Tab navigation slot -->
-    <nav data-slot="tabs" class="mb-6"></nav>
-
-    <!-- Feed slot (smart recommendations) -->
-    <section data-slot="feed" class="mb-8"></section>
-
-    <!-- Library slot (user's collection) -->
-    <section data-slot="library" class="mb-8"></section>
-
-    <!-- Tag weights slot (taste calibration) -->
-    <section data-slot="weights" class="mb-8"></section>
-
-    <!-- Settings slot -->
-    <section data-slot="settings" class="mb-8"></section>
-</div>
-
-<style>
-    /* Minimal styles - plugin will provide its own */
-</style>
+    <section class="space-y-4" data-slot="continue-watching" aria-busy={watchingLoading || $pluginsLoading}>
+        <h2 class="text-sm font-semibold">Сейчас смотрю</h2>
+        {#if watchingLoading || $pluginsLoading}
+            <p role="status" class="text-zinc-400">Загружаем библиотеку…</p>
+        {:else if watchingError}
+            <div role="alert" class="rounded-xl border border-red-800 bg-red-950/50 p-4 text-red-200">
+                Не удалось прочитать библиотеку. {watchingError}
+                <button type="button" class="ml-2 underline" on:click={() => loadWatching()}>Повторить</button>
+            </div>
+        {:else if visibleWatching.length}
+            <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                {#each visibleWatching as item (String(item.id))}
+                    <MediaCard {item} href={watchPath(item)} />
+                {/each}
+            </div>
+        {:else}
+            <p class="rounded-xl border border-zinc-800 bg-zinc-900 p-4 text-zinc-400">
+                Нет тайтлов со статусом «Смотрю» для выбранного типа.
+            </p>
+        {/if}
+    </section>
+    <section class="space-y-4" data-slot="feed">
+        <h2 class="text-sm font-semibold">Недавно открытые</h2>
+        {#if visibleItems.length}
+            <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                {#each visibleItems.slice(0, visibleCount) as item (String(item.id))}
+                    <MediaCard {item} href={watchPath(item, "other", item.catalogKey)} />
+                {/each}
+            </div>
+            {#if visibleItems.length > visibleCount}
+                <button type="button" class="rounded-lg border border-zinc-700 px-4 py-2 hover:border-accent" on:click={() => visibleCount += 18}>
+                    Показать ещё
+                </button>
+            {/if}
+        {:else}
+            <p class="rounded-xl border border-zinc-800 bg-zinc-900 p-4 text-zinc-400">История открытых тайтлов пока пуста.</p>
+        {/if}
+    </section>
+</main>

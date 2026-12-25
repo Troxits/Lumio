@@ -1,102 +1,96 @@
 <script lang="ts">
     import { onMount, onDestroy } from "svelte";
-    import { open } from "@tauri-apps/api/dialog";
-    import { invoke } from "@tauri-apps/api/tauri";
     import {
-        installPlugg,
         listPlugins,
         togglePlugin,
         uninstallPlugg,
-        activateEnabledPlugins,
         pluginErrors,
         pluginSettings,
     } from "../lib/pluginHost";
 
-    let plugins: any[] = [];
+    let plugins: Awaited<ReturnType<typeof listPlugins>> = [];
+    const categories = [
+        { title: "Аниме", ids: ["catalog", "kodik-player", "anilist-sync", "hentai-hub"] },
+        { title: "Сериалы", ids: ["series-catalog", "series-player"] },
+        { title: "Общие / Инструменты", ids: ["local-db", "discord-rpc", "release-tracker"] },
+        { title: "Темы и UI", ids: ["theme-ui", "theme-ui-fade"] },
+    ];
+    const categorized = new Set(categories.flatMap((category) => category.ids));
+
+    $: groups = [
+        ...categories.map(({ title, ids }) => ({ title, items: plugins.filter((plugin) => ids.includes(plugin.id)) })),
+        { title: "Прочие", items: plugins.filter((plugin) => !categorized.has(plugin.id)) },
+    ].filter((group) => group.items.length);
+
     let busy = false;
     let errorMessage = "";
-    let runtimeErrors: Record<string, string> = {};
-    let settings: Record<string, (mount: HTMLElement) => (() => void) | void> = {};
-    let settingsOpen: { node: HTMLElement; cleanup?: () => void } | null = null;
+    let settingsOpen: { pluginId: string; node: HTMLElement; cleanup?: () => void } | null = null;
+    $: if (settingsOpen && !$pluginSettings[settingsOpen.pluginId]) closeSettings();
 
-    pluginErrors.subscribe((value) => (runtimeErrors = value));
-    pluginSettings.subscribe((value) => (settings = value));
+    function describeError(error: unknown): string {
+        return error instanceof Error ? error.message : String(error);
+    }
 
     async function refresh() {
         try {
             plugins = await listPlugins();
         } catch (error) {
-            errorMessage = `Не удалось загрузить список плагинов: ${
-                error instanceof Error ? error.message : String(error)
-            }`;
+            const message = "Не удалось загрузить список плагинов. " + describeError(error);
+            errorMessage = errorMessage ? errorMessage + "\n" + message : message;
         }
     }
 
-    async function installFile() {
+    async function setEnabled(plugin: (typeof plugins)[number]) {
         errorMessage = "";
         busy = true;
         try {
-            const selected = await open({
-                multiple: false,
-                title: "Выберите плагин",
-                filters: [{ name: "Lumio plugins", extensions: ["plugg"] }],
-            });
-            if (!selected || typeof selected !== "string") return;
-            await installPlugg(selected);
-            await refresh();
-        } catch (error) {
-            errorMessage = `Не удалось установить плагин: ${
-                error instanceof Error ? error.message : String(error)
-            }`;
-        } finally {
-            busy = false;
-        }
-    }
-
-    async function importFolder() {
-        errorMessage = "";
-        busy = true;
-        try {
-            const selected = await open({
-                directory: true,
-                multiple: false,
-                title: "Выберите папку с плагинами",
-            });
-            if (!selected || typeof selected !== "string") return;
-            await invoke("import_plugins_folder_command", { path: selected });
-            await refresh();
-            await activateEnabledPlugins();
-        } catch (error) {
-            errorMessage = `Не удалось импортировать папку: ${
-                error instanceof Error ? error.message : String(error)
-            }`;
-        } finally {
-            busy = false;
-        }
-    }
-
-    async function setEnabled(plugin: any) {
-        errorMessage = "";
-        try {
-            await togglePlugin(plugin.id, !plugin.enabled);
-            await refresh();
-            await activateEnabledPlugins();
+            try {
+                await togglePlugin(plugin, !plugin.enabled);
+            } finally {
+                await refresh();
+            }
         } catch (error) {
             errorMessage = `Не удалось изменить состояние плагина: ${
-                error instanceof Error ? error.message : String(error)
+                describeError(error)
             }`;
+        } finally {
+            busy = false;
         }
     }
 
-    async function remove(plugin: any) {
+    async function remove(plugin: (typeof plugins)[number]) {
         errorMessage = "";
+        busy = true;
         try {
             await uninstallPlugg(plugin.id);
             await refresh();
         } catch (error) {
             errorMessage = `Не удалось удалить плагин: ${
-                error instanceof Error ? error.message : String(error)
+                describeError(error)
             }`;
+        } finally {
+            busy = false;
+        }
+    }
+
+    async function manageGroup(items: typeof plugins, removeAll = false) {
+        if (busy) return;
+        if (removeAll && !window.confirm("Удалить все плагины этой категории?")) return;
+        errorMessage = "";
+        busy = true;
+        const enabled = !items.every((plugin) => plugin.enabled);
+        try {
+            for (const plugin of items) {
+                try {
+                    if (removeAll) await uninstallPlugg(plugin.id);
+                    else if (plugin.enabled !== enabled) await togglePlugin(plugin, enabled);
+                } catch (reason) {
+                    errorMessage += plugin.name + ": " + describeError(reason) + "\n";
+                }
+            }
+        } finally {
+            await refresh();
+            busy = false;
         }
     }
 
@@ -110,8 +104,8 @@
         node.remove();
     }
 
-    function openPluginSettings(plugin: any) {
-        const render = settings[plugin.id];
+    function openPluginSettings(plugin: (typeof plugins)[number]) {
+        const render = $pluginSettings[plugin.id];
         if (!render) {
             errorMessage = `У плагина "${plugin.name}" нет настроек`;
             return;
@@ -123,7 +117,7 @@
         const panel = document.createElement("div");
         panel.id = "plugins-settings-panel";
         panel.style.cssText =
-            "background:#18181b;border:1px solid #3f3f46;border-radius:12px;padding:1.5rem;max-width:480px;width:100%;max-height:90vh;overflow-y:auto;position:relative;box-shadow:0 25px 50px -12px rgba(0,0,0,0.5);";
+            "background:var(--lumio-card);border:1px solid var(--lumio-outline);border-radius:12px;padding:1.5rem;max-width:480px;width:100%;max-height:90vh;overflow-y:auto;position:relative;box-shadow:0 25px 50px -12px rgba(0,0,0,0.5);";
         const closeBtn = document.createElement("button");
         closeBtn.type = "button";
         closeBtn.textContent = "✕";
@@ -134,8 +128,14 @@
             if (e.target === node) closeSettings();
         });
         panel.appendChild(closeBtn);
-        const cleanup = render(panel);
-        settingsOpen = { node, cleanup: typeof cleanup === "function" ? cleanup : undefined };
+        let cleanup: ReturnType<typeof render>;
+        try {
+            cleanup = render(panel);
+        } catch (error) {
+            errorMessage = "Не удалось открыть настройки. " + describeError(error);
+            return;
+        }
+        settingsOpen = { pluginId: plugin.id, node, cleanup: typeof cleanup === "function" ? cleanup : undefined };
         node.appendChild(panel);
         document.body.appendChild(node);
     }
@@ -144,10 +144,7 @@
         if (e.key === "Escape" && settingsOpen) closeSettings();
     }
 
-    onMount(async () => {
-        await refresh();
-        await activateEnabledPlugins();
-    });
+    onMount(() => { void refresh(); });
 
     onDestroy(closeSettings);
 </script>
@@ -167,7 +164,7 @@
         }
         .accent-btn {
             background: var(--accent);
-            color: var(--accent-text);
+            color: var(--on-accent);
         }
         .accent-btn:hover {
             background: var(--accent-hover);
@@ -186,6 +183,12 @@
         }
         .accent-delete {
             color: var(--accent);
+            transition: background-color 150ms, color 150ms, border-color 150ms;
+        }
+        .accent-delete:hover:enabled {
+            background: #991b1b;
+            border-color: #ef4444;
+            color: #fff;
         }
     </style>
 
@@ -201,16 +204,13 @@
     </div>
 
     <div class="mt-5 flex gap-3">
-        <button class="accent-btn rounded-lg px-4 py-2 font-semibold" on:click={installFile} disabled={busy}>
-            Установить .plugg
-        </button>
-        <button class="rounded-lg border border-zinc-700 px-4 py-2" on:click={importFolder} disabled={busy}>
-            Импортировать все из папки...
-        </button>
+        <a href="#/plugins/catalog" class="accent-btn rounded-lg px-4 py-2 font-semibold">
+            Библиотека плагинов
+        </a>
     </div>
 
     {#if errorMessage}
-        <div role="alert" class="mt-4 rounded-lg border border-red-700 bg-red-950/50 px-4 py-3 text-sm text-red-200">
+        <div role="alert" class="mt-4 whitespace-pre-line rounded-lg border border-red-700 bg-red-950/50 px-4 py-3 text-sm text-red-200">
             {errorMessage}
         </div>
     {/if}
@@ -218,37 +218,53 @@
     {#if plugins.length === 0}
         <p class="mt-8 text-zinc-400">Установленные плагины отсутствуют.</p>
     {:else}
-        <div class="mt-6 divide-y divide-zinc-800 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900">
-            {#each plugins as plugin (plugin.id)}
-                <div class="flex items-center justify-between gap-4 px-4 py-3">
-                    <div class="min-w-0">
-                        <div class="font-semibold">{plugin.name}</div>
-                        <div class="text-xs text-zinc-500">{plugin.id} · {plugin.version}</div>
-                        {#if runtimeErrors[plugin.id]}
-                            <p class="mt-1 rounded-lg border border-red-800 bg-red-950/40 px-3 py-1 text-xs text-red-300">
-                                Ошибка: {runtimeErrors[plugin.id]}
-                            </p>
-                        {/if}
-                    </div>
-                    <div class="flex items-center gap-2">
-                        {#if settings[plugin.id]}
-                            <button type="button" on:click={() => openPluginSettings(plugin)} class="accent-link text-xs underline">
-                                Настройки
+        {#each groups as group (group.title)}
+            <section class="mt-6" aria-label={group.title}>
+                <div class="divide-y divide-zinc-800 overflow-hidden rounded-xl border lumio-surface-card">
+                    <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                        <h2 class="text-sm font-semibold">{group.title}</h2>
+                        <div class="flex flex-wrap gap-2">
+                            <button class="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs" disabled={busy}
+                                on:click={() => manageGroup(group.items)}>
+                                {group.items.every((plugin) => plugin.enabled) ? "Выключить все" : "Включить все"}
                             </button>
-                        {/if}
-                        <button
-                            class="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs"
-                            on:click={() => setEnabled(plugin)}
-                        >
-                            {plugin.enabled ? "Выкл" : "Вкл"}
-                        </button>
-                        <button class="accent-delete rounded-lg px-2.5 py-1.5 text-xs" on:click={() => remove(plugin)}>
-                            Удалить
-                        </button>
+                            <button class="accent-delete rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs" disabled={busy}
+                                on:click={() => manageGroup(group.items, true)}>Удалить все</button>
+                        </div>
                     </div>
+                    {#each group.items as plugin (plugin.id)}
+                        <div class="flex items-center justify-between gap-4 px-4 py-3">
+                            <div class="min-w-0">
+                                <div class="font-semibold">{plugin.name}</div>
+                                <div class="text-xs text-zinc-500">{plugin.id} · {plugin.version}</div>
+                                {#if $pluginErrors[plugin.id]}
+                                    <p class="mt-1 rounded-lg border border-red-800 bg-red-950/40 px-3 py-1 text-xs text-red-300">
+                                        Ошибка: {$pluginErrors[plugin.id]}
+                                    </p>
+                                {/if}
+                            </div>
+                            <div class="flex items-center gap-2">
+                                {#if $pluginSettings[plugin.id]}
+                                    <button type="button" on:click={() => openPluginSettings(plugin)} disabled={busy} class="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs">
+                                        Настройки
+                                    </button>
+                                {/if}
+                                <button
+                                    class="rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs"
+                                    on:click={() => setEnabled(plugin)}
+                                    disabled={busy}
+                                >
+                                    {plugin.enabled ? "Выкл" : "Вкл"}
+                                </button>
+                                <button class="accent-delete rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs" on:click={() => remove(plugin)} disabled={busy}>
+                                    Удалить
+                                </button>
+                            </div>
+                        </div>
+                    {/each}
                 </div>
-            {/each}
-        </div>
+            </section>
+        {/each}
     {/if}
 
     <!-- Reserved slot for plugin-provided management widgets -->

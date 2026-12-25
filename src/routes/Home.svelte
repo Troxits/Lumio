@@ -1,54 +1,129 @@
-﻿<script lang="ts">
-    // Clean home route - plugin slots for catalog, search, continue watching, etc.
-    import { catalogProvider } from "../lib/pluginHost";
+<script lang="ts">
+    import { onDestroy } from "svelte";
+    import { querystring, replace } from "svelte-spa-router";
+    import MediaCard from "../lib/MediaCard.svelte";
+    import { catalogs, pluginsLoading, type CatalogProvider, type CatalogQuery } from "../lib/pluginHost";
+    import { errorText, watchPath, type MediaItem } from "../lib/media";
+
+    let selectedKey = "";
+    let searchInput = "";
+    let search = "";
+    let section: CatalogQuery["section"] = "popular";
+    let items: MediaItem[] = [];
+    let loading = false;
+    let error = "";
+    let requestId = 0;
+    let lastQuery: { provider?: CatalogProvider; search: string; section: CatalogQuery['section'] } | undefined;
+
+    $: catalogQuery = new URLSearchParams($querystring);
+    $: requestedCatalog = catalogQuery.get("catalog");
+    $: selected = $catalogs.find((catalog) => catalog.key === requestedCatalog || catalog.pluginId === requestedCatalog) ??
+        $catalogs.find((catalog) => catalog.key === selectedKey) ?? $catalogs[0];
+    $: syncCatalog(selected?.provider, search, section);
+
+    function syncCatalog(provider: CatalogProvider | undefined, query: string, category: CatalogQuery["section"]) {
+        if (lastQuery && lastQuery.provider === provider && lastQuery.search === query && lastQuery.section === category) return;
+        lastQuery = { provider, search: query, section: category };
+        void load(provider, query, category);
+    }
+
+    async function load(provider: CatalogProvider | undefined, query: string, category: CatalogQuery["section"]) {
+        const id = ++requestId;
+        items = [];
+        error = "";
+        loading = Boolean(provider);
+        if (!provider) return;
+        try {
+            const results = await provider.getCatalog({
+                section: category,
+                search: query || undefined,
+                status: category === "ongoing" ? "ongoing" : undefined,
+            });
+            if (id === requestId) items = results;
+        } catch (reason) {
+            if (id === requestId) error = errorText(reason);
+        } finally {
+            if (id === requestId) loading = false;
+        }
+    }
+
+    function chooseCatalog(key: string) {
+        selectedKey = key;
+        if (requestedCatalog) {
+            const query = new URLSearchParams(catalogQuery);
+            query.set("catalog", key);
+            void replace("/?" + query.toString());
+        }
+    }
+
+    function chooseCategory(category: CatalogQuery["section"]) {
+        search = searchInput = "";
+        section = category;
+    }
+
+    onDestroy(() => { requestId++; });
 </script>
 
-<div data-slot="plugin-slot" class="min-h-screen">
-    {#if $catalogProvider}
-        <!-- Header/Navigation slot -->
-        <header data-slot="home-hero" class="mb-6"></header>
-
-        <!-- Search slot -->
-        <div data-slot="catalog-grid" class="mb-6"></div>
-
-        <!-- Continue Watching slot -->
-        <section data-slot="continue-watching" class="mb-8"></section>
-
-        <!-- Trending/Ongoing slot -->
-        <section data-slot="trending" class="mb-8"></section>
-
-        <!-- Popular slot -->
-        <section data-slot="popular" class="mb-8"></section>
-
-        <!-- Genres/Categories slot -->
-        <section data-slot="sidebar-extra" class="mb-8"></section>
-
-        <!-- Footer slot -->
-        <footer data-slot="footer" class="mt-12"></footer>
-    {:else}
-        <!-- Dev-Ð±Ñ€Ð°ÑƒÐ·ÐµÑ€ fallback: Ð¿Ð»Ð°Ð³Ð¸Ð½Ñ‹ Ð·Ð°Ð³Ñ€ÑƒÐ¶Ð°ÑŽÑ‚ÑÑ Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ñ‡ÐµÑ€ÐµÐ· Tauri -->
-        <div class="min-h-screen flex flex-col items-center justify-center p-6 text-slate-300">
-            <h1 class="text-2xl font-semibold mb-4">Lumio</h1>
-            <p class="mb-8 max-w-md text-center leading-relaxed">
-                ÐŸÐ»Ð°Ð³Ð¸Ð½Ñ‹ ÐºÐ°Ñ‚Ð°Ð»Ð¾Ð³Ð° Ð·Ð°Ð³Ñ€ÑƒÐ¶Ð°ÑŽÑ‚ÑÑ Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ð²Ð½ÑƒÑ‚Ñ€Ð¸ Ð¿Ñ€Ð¸Ð»Ð¾Ð¶ÐµÐ½Ð¸Ñ Tauri.<br />
-                Ð’ Ð¾Ð±Ñ‹Ñ‡Ð½Ð¾Ð¼ Ð±Ñ€Ð°ÑƒÐ·ÐµÑ€Ðµ ({window.location.origin}) Tauri API Ð½ÐµÐ´Ð¾ÑÑ‚ÑƒÐ¿ÐµÐ½,<br />
-                Ð¿Ð¾ÑÑ‚Ð¾Ð¼Ñƒ ÑÐ»Ð¾Ñ‚Ñ‹ ÐºÐ¾Ð½Ñ‚ÐµÐ½Ñ‚Ð° Ð¿ÑƒÑÑ‚Ñ‹Ðµ. Ð¡Ð¾Ð±ÐµÑ€Ð¸Ñ‚Ðµ Ð¿Ñ€Ð¸Ð»Ð¾Ð¶ÐµÐ½Ð¸Ðµ Ñ‡ÐµÑ€ÐµÐ·
-                <code class="bg-slate-800 px-1.5 rounded">npm run tauri</code>, Ñ‡Ñ‚Ð¾Ð±Ñ‹ ÑƒÐ²Ð¸Ð´ÐµÑ‚ÑŒ ÐºÐ°Ñ‚Ð°Ð»Ð¾Ð³.
-            </p>
-            <a
-                href="https://github.com/Troxits/Lumio/releases/latest"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="underline hover:text-white"
-            >
-                Ð¡ÐºÐ°Ñ‡Ð°Ñ‚ÑŒ Ñ€ÐµÐ»Ð¸Ð·
-            </a>
+<main class="mx-auto max-w-screen-xl space-y-6 p-4 sm:p-8" data-slot="plugin-slot">
+    <h1 class="text-2xl font-bold" data-slot="home-hero">Каталог</h1>
+    {#if selected}
+        <form class="flex flex-wrap items-end gap-3" on:submit|preventDefault={() => {
+            const next = searchInput.trim();
+            if (next === search) void load(selected.provider, search, section);
+            else search = next;
+        }}>
+            <label class="grid gap-1 text-sm">
+                Каталог
+                <select class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2" value={selected.key}
+                    on:change={(event) => chooseCatalog(event.currentTarget.value)}>
+                    {#each $catalogs as catalog (catalog.key)}
+                        <option value={catalog.key}>
+                            {catalog.name}{catalog.scope === "anime" ? " · Аниме" : catalog.scope === "series" ? " · Сериалы и фильмы" : ""}
+                        </option>
+                    {/each}
+                </select>
+            </label>
+            <label class="grid min-w-[12rem] flex-1 gap-1 text-sm">
+                Поиск
+                <input type="search" class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2"
+                    bind:value={searchInput} placeholder="Название" />
+            </label>
+            <button type="submit" class="rounded-lg bg-accent px-4 py-2 text-sm font-semibold hover:bg-accent_hover">
+                Найти
+            </button>
+        </form>
+        <div class="flex flex-wrap gap-2" aria-label="Раздел каталога">
+            <button type="button" class="rounded-lg border border-zinc-700 px-3 py-2 text-sm aria-pressed:border-accent"
+                aria-pressed={!search && section === "popular"} on:click={() => chooseCategory("popular")}>
+                Популярное
+            </button>
+            <button type="button" class="rounded-lg border border-zinc-700 px-3 py-2 text-sm aria-pressed:border-accent"
+                aria-pressed={!search && section === "ongoing"} on:click={() => chooseCategory("ongoing")}>
+                Сейчас выходят
+            </button>
         </div>
     {/if}
-</div>
 
-<style>
-    /* Minimal styles - plugin will provide its own */
-</style>
-
-
+    <section data-slot="catalog-grid" aria-busy={loading || $pluginsLoading}>
+        {#if loading || (!selected && $pluginsLoading)}
+            <p role="status" class="text-zinc-400">Загружаем каталог…</p>
+        {:else if !selected}
+            <p class="text-zinc-400">Активируйте плагин каталога в <a class="text-accent underline" href="#/plugins">настройках плагинов</a>.</p>
+        {:else if error}
+            <div role="alert" class="space-y-2 rounded-xl border border-red-800 bg-red-950/50 p-4 text-red-200">
+                <p>Не удалось загрузить каталог. {error}</p>
+                <button type="button" class="underline" on:click={() => load(selected.provider, search, section)}>Повторить</button>
+            </div>
+        {:else if !items.length}
+            <p class="rounded-xl border border-zinc-800 bg-zinc-900 p-4 text-zinc-400">
+                {search ? "По вашему запросу ничего не найдено." : "В этом разделе пока нет тайтлов."}
+            </p>
+        {:else}
+            <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                {#each items as item}
+                    <MediaCard {item} href={watchPath(item, selected.scope, selected.key)} />
+                {/each}
+            </div>
+        {/if}
+    </section>
+</main>

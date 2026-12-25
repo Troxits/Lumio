@@ -44,8 +44,11 @@ plugins/
 
 .ui_bridge_shots/
 
-.ui_bridge_shots/
-
 .vscode/
 scripts/
 _examples/
+
+# Local packages, backups, audit notes and tools
+/_workspace/
+*.tmp
+*.bak

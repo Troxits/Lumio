@@ -8,36 +8,16 @@
   },
   "package": {
     "productName": "Lumio",
-    "version": "0.1.0"
+    "version": "0.3.0"
   },
   "tauri": {
     "allowlist": {
       "all": false,
-      "http": {
-        "all": true,
-        "request": true,
-        "scope": []
-      },
       "window": {
         "setFullscreen": true
       },
       "dialog": {
-        "all": true,
         "open": true
-      },
-      "shell": {
-        "open": true
-      },
-      "fs": {
-        "exists": true,
-        "readFile": true,
-        "writeFile": true,
-        "createDir": true,
-        "readDir": true,
-        "scope": ["$APPCACHE/**"]
-      },
-      "path": {
-        "all": true
       }
     },
     "bundle": {
@@ -74,7 +54,8 @@
       }
     },
     "security": {
-      "csp": null, "devCsp": null
+      "csp": "default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; font-src 'self' data:; connect-src 'self' https: ipc: http://ipc.localhost https://ipc.localhost; media-src 'self' https: blob:; frame-src https:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; font-src 'self' data:; connect-src 'self' ws://localhost:1420 https: ipc: http://ipc.localhost https://ipc.localhost; media-src 'self' https: blob:; frame-src https:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'"
     },
     "updater": {
       "active": false
