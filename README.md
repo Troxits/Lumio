@@ -1,3 +1,5 @@
+License: MIT
+Version: v0.3.0
 # Lumio
 
 Desktop media hub built with **Tauri**, **Rust**, **Svelte**, and **TypeScript**, designed around a modular `.plugg` plugin architecture.
