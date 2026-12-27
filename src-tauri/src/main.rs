@@ -2,9 +2,11 @@
 
 mod plugins;
 mod discord;
+mod portal;
 
 use plugins::{
     import_plugins_folder_command, install_plugg, install_catalog_plugin, load_plugin_catalog, list_plugins, plugin_fetch, plugin_open_url,
+    confirm_plugin_install, rollback_plugin_install,
     plugin_read_entry, toggle_plugin, uninstall_plugg, PluginManager,
 };
 
@@ -26,10 +28,16 @@ fn main() {
             install_plugg,
             load_plugin_catalog,
             install_catalog_plugin,
+            confirm_plugin_install,
+            rollback_plugin_install,
             discord::discord_presence,
             list_plugins,
             plugin_fetch,
             plugin_open_url,
+            portal::open_plugin_portal,
+            portal::resize_plugin_portal,
+            portal::close_plugin_portal,
+            portal::navigate_plugin_portal,
             plugin_read_entry,
             toggle_plugin,
             uninstall_plugg,

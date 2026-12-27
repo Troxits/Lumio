@@ -2,11 +2,15 @@
     import { onDestroy, onMount } from "svelte";
     import { querystring } from "svelte-spa-router";
     import { preferredSource, readPlaybackPreferences, savePlaybackPreferences } from "../lib/playbackPreferences";
+    import { cachedLoad } from "../lib/localCache";
+    import { PlaybackSession, resumeRecord, playbackHistory, recordsForTitle } from "../lib/playbackHistory";
     import { rememberTitle } from "../lib/recentTitles";
+    import RatingBadge from "../lib/RatingBadge.svelte";
+    import SkipControls from "../lib/SkipControls.svelte";
     import MediaCard from "../lib/MediaCard.svelte";
     import TitleLibraryControls from "../lib/TitleLibraryControls.svelte";
     import { bindPlayerFrame, catalogs, pluginsLoading, resolveStreams, setPlayerWindowFullscreen, streamProviders,
-        sendKodikCommand, publishPlayerPresence, type FramePlaybackEvent, type CatalogProvider, type ProviderEntry, type StreamProvider } from "../lib/pluginHost";
+        sendKodikCommand, isKodikPlugin, publishPlayerPresence, videoEnhancers, type EnhancementMode, type FramePlaybackEvent, type CatalogProvider, type ProviderEntry, type StreamProvider } from "../lib/pluginHost";
     import { episodeChoices, errorText, mediaTitle, mediaType, playbackSources, positiveInteger,
         providerScope, seasonChoices, watchPath, type MediaItem, type MediaType, type RelatedTitle, type StreamSource } from "../lib/media";
 
@@ -18,6 +22,7 @@
         catalog: string | null;
         season: number;
         episode: number;
+        resume: boolean;
     }
 
     let metadata: MediaItem | null = null;
@@ -27,8 +32,54 @@
     let selectedPlugin = "";
     let preferences = readPlaybackPreferences();
     let frame: HTMLIFrameElement;
-    let directPlayer: { control(action: "toggle" | "back" | "forward" | "fullscreen"): Promise<void> } | undefined;
+    let directPlayer: { control(action: "toggle" | "back" | "forward" | "fullscreen"): Promise<void>; seek(seconds: number): void } | undefined;
+    let episodeProgress: Record<number, { position: number; completed: boolean }> = {};
+    let enhancement: EnhancementMode = "off";
+    try {
+        const saved = localStorage.getItem("lumio:enhancement");
+        if (saved === "light" || saved === "high") enhancement = saved;
+    } catch {}
+    let enhancementError = "";
+    $: if (source) enhancementError = "";
+    function showEnhancementError(error: string) { enhancementError = error; }
+    function chooseEnhancement(value: string) {
+        enhancement = value === "light" || value === "high" ? value : "off";
+        enhancementError = "";
+        try { localStorage.setItem("lumio:enhancement", enhancement); } catch {}
+    }
+    function seek(seconds: number) {
+        if (frame && kodikFrame) sendKodikCommand(frame, "seek", seconds);
+        else if (source?.kind !== "embed") directPlayer?.seek(seconds);
+    }
+    function episodeTime(seconds: number) {
+        return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
+    }
+    function updateEpisodeProgress() {
+        if (!playbackSession) return;
+        const previous = episodeProgress[episode];
+        const next = { position: Math.floor(position), completed: playbackSession.isCompleted };
+        if (previous?.position !== next.position || previous?.completed !== next.completed) episodeProgress = { ...episodeProgress, [episode]: next };
+    }
+    function toggleCurrentWatched() {
+        if (!playbackSession) return;
+        playbackSession.markCompleted(!playbackSession.isCompleted);
+        updateEpisodeProgress();
+    }
     let playing = false;
+    let failedSources: string[] = [];
+    let fallbackNotice = "";
+    let playbackSession: PlaybackSession | undefined;
+    let sessionKey = "";
+    let progressKey = "";
+    let historyRequest = 0;
+    let historyReady = false;
+    let resumeAt = 0;
+    let frameResumed = false;
+    let sourceTimer: number | undefined;
+    let manualTracking = false;
+    let manualTimer: number | undefined;
+    let manualClock = 0;
+
     let position = 0;
     let duration = 0;
     let continuePlayback = false;
@@ -65,7 +116,7 @@
             : mediaType({ id: route.id });
         return {
             id: route.id, media, catalog: options.get("catalog"),
-            season: positiveInteger(options.get("season")), episode: positiveInteger(route.index),
+            season: positiveInteger(options.get("season")), episode: positiveInteger(route.index), resume: options.get("resume") === "1",
         };
     }
 
@@ -86,7 +137,27 @@
     $: sources = playbackSources(streams, season, episode).filter((item) =>
         item.kind !== "embed" || new URL(item.url).origin !== window.location.origin
     );
-    $: source = preferredSource(sources, selectedSource, preferences.voice);
+    $: source = preferredSource(sources.filter((item) => !failedSources.includes(item.id)), selectedSource, preferences.voice);
+    $: syncHistory(metadata, media, season, episode, catalog?.key);
+    $: syncSourceTracking(source ? source.id + ":" + source.url : "");
+    $: kodikFrame = source?.kind === "embed" && isKodikPlugin(player?.pluginId);
+    let trackingSource = "";
+    function syncSourceTracking(key: string) {
+        if (trackingSource === key) return;
+        trackingSource = key;
+        stopManualTracking();
+        window.clearTimeout(sourceTimer);
+    }
+
+    function watchFrame(node: HTMLIFrameElement, id: string) {
+        const loaded = () => window.clearTimeout(timer);
+        const timer = window.setTimeout(() => {
+            if (node.isConnected && source?.id === id) failSource("Не удалось загрузить iframe вовремя.");
+        }, 20000);
+        node.addEventListener("load", loaded, { once: true });
+        return { destroy() { loaded(); node.removeEventListener("load", loaded); } };
+    }
+
 
     function syncRelated(value: Target, entry: ProviderEntry<CatalogProvider> | undefined) {
         const provider = entry?.provider;
@@ -99,14 +170,14 @@
         const request = ++relatedRequest;
         const tmdbType = value.media === "movie" ? "movie" : value.media === "series" ? "tv" : undefined;
         if (provider?.getRelated) {
-            void provider.getRelated(value.id, tmdbType).then((items) => {
+            void cachedLoad("related:" + entry?.key + ":" + key, () => provider.getRelated!(value.id, tmdbType)).then((items) => {
                 if (request === relatedRequest) related = items;
             }).catch(() => {
                 if (request === relatedRequest) related = [];
             });
         }
         if (provider?.getSimilar) {
-            void provider.getSimilar(value.id, tmdbType).then((items) => {
+            void cachedLoad("similar:" + entry?.key + ":" + key, () => provider.getSimilar!(value.id, tmdbType)).then((items) => {
                 if (request === relatedRequest) similar = items;
             }).catch(() => {
                 if (request === relatedRequest) similar = [];
@@ -139,6 +210,8 @@
         const id = ++detailId;
         metadata = null;
         detailError = "";
+        failedSources = [];
+        fallbackNotice = "";
         media = value.media;
         season = value.season;
         episode = value.episode;
@@ -147,20 +220,141 @@
         const fallback: MediaItem = { id: value.id, type: value.media };
         try {
             const tmdbType = value.media === "movie" ? "movie" : value.media === "series" ? "tv" : undefined;
-            const details = provider ? await provider.provider.getDetailsMeta(value.id, tmdbType) : fallback;
+            const details = provider ? await cachedLoad("details:" + provider.key + ":" + value.id + ":" + (tmdbType || ""), () => provider.provider.getDetailsMeta(value.id, tmdbType), 30 * 60 * 1000) : fallback;
             if (id !== detailId) return;
             media = mediaType(details, value.media === "other" ? provider?.scope : value.media);
             season = details.seasons?.length && !details.seasons.some((item) => item.number === value.season)
                 ? details.seasons[0].number : value.season;
+            if (value.resume) {
+                const previous = await resumeRecord({ ...details, type: media });
+                if (id !== detailId) return;
+                if (previous) {
+                    season = previous.season;
+                    episode = previous.episode;
+                    if (previous.completed && media !== "movie") {
+                        const count = details.seasons?.find((item) => item.number === season)?.episode_count ||
+                            (typeof details.episodes === "number" ? details.episodes : 0);
+                        if (count && episode < count) episode++;
+                    }
+                }
+            }
             metadata = details;
             if (provider) rememberTitle({ ...details, type: media }, provider.key);
         } catch (reason) {
             if (id !== detailId) return;
             detailError = errorText(reason);
-            if (value.media === "anime") metadata = fallback;
+            if (value.media === "anime") {
+                const previous = await resumeRecord(fallback);
+                if (id !== detailId) return;
+                if (value.resume && previous) { season = previous.season; episode = previous.episode; }
+                metadata = previous?.item || fallback;
+            }
         } finally {
             if (id === detailId) metadataLoading = false;
         }
+    }
+
+    function syncHistory(item: MediaItem | null, type: MediaType, seasonNumber: number, episodeNumber: number, catalogKey?: string) {
+        const key = item ? JSON.stringify([item.id, type, seasonNumber, episodeNumber]) : "";
+        if (key === sessionKey) return;
+        sessionKey = key;
+        const nextProgressKey = item ? JSON.stringify([item.id, type, seasonNumber]) : "";
+        if (progressKey !== nextProgressKey) {
+            episodeProgress = {};
+            progressKey = nextProgressKey;
+        }
+        stopManualTracking();
+        playbackSession?.close();
+        playbackSession = undefined;
+        historyReady = false;
+        resumeAt = 0;
+        const request = ++historyRequest;
+        if (!item) return;
+        void playbackHistory().then((history) => {
+            const records = recordsForTitle(history, { ...item, type }).filter((record) => record.season === seasonNumber).sort((a, b) => a.updatedAt - b.updatedAt);
+            const previous = records.filter((record) => record.episode === episodeNumber).at(-1);
+            if (request !== historyRequest || disposed) return;
+            episodeProgress = Object.fromEntries(records.map((record) => [record.episode, { position: record.position, completed: record.completed }]));
+            playbackSession = new PlaybackSession(item, type, seasonNumber, episodeNumber, catalogKey, previous);
+            resumeAt = playbackSession.resumeAt;
+            position = resumeAt;
+            duration = previous?.duration || 0;
+            historyReady = true;
+        });
+    }
+
+    function stopManualTracking() {
+        window.clearInterval(manualTimer);
+        manualTimer = undefined;
+        manualTracking = false;
+        playbackSession?.flush();
+    }
+
+    function toggleManualTracking() {
+        if (manualTracking) { stopManualTracking(); return; }
+        if (!playbackSession) return;
+        manualTracking = true;
+        manualClock = performance.now();
+        manualTimer = window.setInterval(() => {
+            const now = performance.now();
+            const elapsed = (now - manualClock) / 1000;
+            manualClock = now;
+            if (document.visibilityState === "visible" && elapsed <= 2.5) playbackSession?.accountManual(elapsed);
+        }, 1000);
+    }
+
+    function finishManualEpisode() {
+        stopManualTracking();
+        playbackSession?.ended();
+        updateEpisodeProgress();
+        if (preferences.autoNext) nextEpisode();
+    }
+
+    function trackTime(seconds: number) {
+        if (!historyReady || !Number.isFinite(seconds)) return;
+        if (!frameResumed && kodikFrame && frame && resumeAt > 0) {
+            frameResumed = true;
+            sendKodikCommand(frame, "seek", duration > 1 ? Math.min(resumeAt, duration - 1) : resumeAt);
+            return;
+        }
+        position = seconds;
+        playbackSession?.sample(seconds);
+        updateEpisodeProgress();
+    }
+
+    function trackPlaying(value: boolean) {
+        playing = value;
+        playbackSession?.setPlaying(value);
+        if (value) window.clearTimeout(sourceTimer);
+    }
+
+    function trackDuration(value: number) {
+        if (!Number.isFinite(value)) return;
+        duration = value;
+        playbackSession?.setDuration(value);
+    }
+
+    function failSource(reason?: string) {
+        window.clearTimeout(sourceTimer);
+        if (!source || failedSources.includes(source.id)) return;
+        stopManualTracking();
+        playbackSession?.setPlaying(false);
+        resumeAt = position;
+        const previous = source;
+        const next = sources.find((item) => item.id !== previous.id && !failedSources.includes(item.id));
+        failedSources = [...failedSources, previous.id];
+        if (next) {
+            selectedSource = next.id;
+            continuePlayback = true;
+            fallbackNotice = "Источник " + previous.label + " недоступен. " + (reason ? reason + " " : "") + "Переключаем на " + next.label + ".";
+        } else playbackError = "Источники не удалось воспроизвести. " + (reason ? reason + " " : "") + "Выберите другой плеер или повторите загрузку.";
+    }
+
+    function retrySources() {
+        failedSources = [];
+        selectedSource = "";
+        fallbackNotice = playbackError = "";
+        void loadStreams(player, metadata, media, season, episode, true);
     }
 
     function chooseEpisode(next: number) {
@@ -168,6 +362,10 @@
         selectedSource = source?.id ?? selectedSource;
         continuePlayback = false;
         episode = next;
+    }
+
+    function chooseQuality(value: string) {
+        if (value === "auto" || value === "max" || value === "economy") updatePreferences({ ...preferences, quality: value });
     }
 
     function updatePreferences(next: typeof preferences) {
@@ -209,23 +407,35 @@
     }
 
     function onEnded() {
+        playbackSession?.ended();
+        updateEpisodeProgress();
         playing = false;
         if (preferences.autoNext) nextEpisode();
     }
 
     function onFramePlayback(event: FramePlaybackEvent) {
-        if (event.type === "play") playing = true;
-        else if (event.type === "pause") playing = false;
+        if (event.type === "play") trackPlaying(true);
+        else if (event.type === "pause") trackPlaying(false);
         else if (event.type === "ended") onEnded();
-        else if (event.type === "time") position = event.seconds;
-        else if (event.type === "duration") duration = event.seconds;
+        else if (event.type === "time") {
+            if (event.duration) trackDuration(event.duration);
+            trackTime(event.seconds);
+        }
+        else if (event.type === "duration") trackDuration(event.seconds);
     }
 
     function onFrameLoad(event: Event) {
         if (event.currentTarget !== frame) return;
-        playing = false;
-        position = duration = 0;
-        if (continuePlayback && player?.pluginId === "kodik-player" && frame) sendKodikCommand(frame, "play");
+        stopManualTracking();
+        trackPlaying(false);
+        position = resumeAt;
+        duration = 0;
+        frameResumed = false;
+        window.clearTimeout(sourceTimer);
+        if (continuePlayback && kodikFrame) {
+            sourceTimer = window.setTimeout(() => { if (!playing && continuePlayback) failSource(); }, 20000);
+        }
+        if (continuePlayback && kodikFrame && frame) sendKodikCommand(frame, "play");
     }
 
     function syncStreams(entry: ProviderEntry<StreamProvider> | undefined, details: MediaItem | null,
@@ -245,14 +455,17 @@
         type: MediaType,
         seasonNumber: number,
         episodeNumber: number,
+        forceRefresh = false,
     ) {
         const id = ++streamId;
         streamsLoading = Boolean(entry && details);
         streamError = playbackError = "";
+        failedSources = [];
+        fallbackNotice = "";
         if (!entry || !details) return;
         try {
             const results = await resolveStreams(entry.provider, {
-                id: String(details.id), media: type, metadata: details, season: seasonNumber, episode: episodeNumber,
+                id: String(details.id), media: type, metadata: details, season: seasonNumber, episode: episodeNumber, forceRefresh,
             });
             if (id === streamId) {
                 streams = results;
@@ -353,7 +566,7 @@
         }
         const action = key === " " ? "toggle" : key === "arrowleft" ? "back" : key === "arrowright" ? "forward" : undefined;
         if (!action || (action === "toggle" && event.repeat)) return;
-        if (frame && player.pluginId === "kodik-player") {
+        if (frame && kodikFrame) {
             event.preventDefault();
             if (action === "toggle") sendKodikCommand(frame, playing ? "pause" : "play");
             else sendKodikCommand(frame, "seek", Math.max(0, Math.min(duration || Number.MAX_SAFE_INTEGER, position + (action === "back" ? -10 : 10))));
@@ -363,11 +576,17 @@
         }
     }
 
+    function checkpoint() { playbackSession?.flush(); }
+
     onMount(() => {
         document.addEventListener("fullscreenchange", handleDocumentFullscreen);
+        document.addEventListener("visibilitychange", checkpoint);
+        window.addEventListener("pagehide", checkpoint);
         window.addEventListener("keydown", handleKeys, true);
         return () => {
             document.removeEventListener("fullscreenchange", handleDocumentFullscreen);
+            document.removeEventListener("visibilitychange", checkpoint);
+            window.removeEventListener("pagehide", checkpoint);
             window.removeEventListener("keydown", handleKeys, true);
         };
     });
@@ -378,6 +597,10 @@
         detailId++;
         streamId++;
         relatedRequest++;
+        historyRequest++;
+        stopManualTracking();
+        playbackSession?.close();
+        window.clearTimeout(sourceTimer);
         publishPlayerPresence(null);
     });
 </script>
@@ -393,6 +616,7 @@
     {/if}
 
     {#if metadata}
+        <RatingBadge item={{ ...metadata, type: media }} detailed />
         <TitleLibraryControls item={metadata} {media} />
     {/if}
 
@@ -427,15 +651,6 @@
                         </select>
                     </label>
                 {/if}
-                <label class="grid gap-1 text-sm">
-                    Эпизод
-                    <select class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2" value={episode}
-                        on:change={(event) => chooseEpisode(Number(event.currentTarget.value))}>
-                        {#each episodes as item (item.number)}
-                            <option value={item.number}>{item.title || "Серия " + item.number}</option>
-                        {/each}
-                    </select>
-                </label>
             {/if}
             {#if sources.length > 1}
                 <label class="grid gap-1 text-sm">
@@ -443,6 +658,8 @@
                     <select class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2" value={source?.id}
                         on:change={(event) => {
                             selectedSource = event.currentTarget.value;
+                            failedSources = failedSources.filter((id) => id !== selectedSource);
+                            resumeAt = position;
                             continuePlayback = false;
                             playbackError = "";
                         }}>
@@ -453,6 +670,32 @@
         </div>
     {/if}
 
+    {#if metadata && player && media !== "movie" && episodes.length}
+        <section class="space-y-2" aria-label="Серии">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-sm font-semibold">Серии</h2>
+                <button type="button" class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs hover:border-accent" disabled={!historyReady}
+                    on:click={toggleCurrentWatched}>{episodeProgress[episode]?.completed ? "Снять отметку просмотра" : "Отметить просмотренной"}</button>
+            </div>
+            <div class="episode-grid">
+                {#each episodes as item (item.number)}
+                    {@const progress = episodeProgress[item.number]}
+                    <button type="button" aria-pressed={episode === item.number} aria-label={"Серия " + item.number + (progress?.completed ? ", просмотрена" : progress?.position ? ", " + episodeTime(progress.position) : "")}
+                        title={item.title || "Серия " + item.number} class="min-h-[56px] rounded-lg border px-1 py-2 text-sm font-semibold transition-colors hover:border-accent"
+                        class:episode-watched={progress?.completed} class:episode-selected={episode === item.number}
+                        class:episode-neutral={!progress?.completed} on:click={() => chooseEpisode(item.number)}>
+                        <span class="block">{item.number}</span>
+                        {#if progress?.completed}<span class="block text-xs">✓</span>
+                        {:else if progress?.position > 0}<span class="block text-xs font-normal text-zinc-400">{episodeTime(progress.position)}</span>{/if}
+                    </button>
+                {/each}
+            </div>
+        </section>
+    {/if}
+
+    {#if resumeAt > 0}
+        <p class="text-sm text-zinc-400">Продолжение с {Math.floor(resumeAt / 60)}:{String(Math.floor(resumeAt % 60)).padStart(2, "0")}</p>
+    {/if}
     <details class="rounded-xl border lumio-surface-card p-3">
         <summary class="cursor-pointer text-sm font-semibold">Настройки воспроизведения</summary>
         <div class="mt-3 flex flex-wrap items-end gap-3">
@@ -466,6 +709,13 @@
                     {/each}
                 </select>
             </label>
+            <label class="grid gap-1 text-sm">
+                Качество HLS
+                <select class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2" value={preferences.quality}
+                    on:change={(event) => chooseQuality(event.currentTarget.value)}>
+                    <option value="max">Максимум</option><option value="auto">Авто</option><option value="economy">Экономия</option>
+                </select>
+            </label>
             <label class="flex items-center gap-2 text-sm">
                 <input type="checkbox" checked={preferences.autoNext}
                     on:change={(event) => updatePreferences({ ...preferences, autoNext: event.currentTarget.checked })} />
@@ -475,9 +725,20 @@
         <p class="mt-2 text-xs text-zinc-400">Space — пауза / пуск · F — полный экран · ← / → — 10 сек · N — следующая серия</p>
     </details>
 
+    {#if $videoEnhancers.length && source}
+        <div class="flex flex-wrap items-center gap-2 text-sm">
+            <label for="video-enhancement">Апскейлер</label>
+            <select id="video-enhancement" class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2" value={enhancement}
+                disabled={source.kind === "embed"} on:change={(event) => chooseEnhancement(event.currentTarget.value)}>
+                <option value="off">Выкл</option><option value="light">Лёгкий</option><option value="high">Высокий</option>
+            </select>
+            {#if source.kind === "embed"}<span class="text-xs text-zinc-400">Недоступен внутри внешнего iframe.</span>{/if}
+            {#if enhancementError}<span role="status" class="text-xs text-zinc-400">{enhancementError}</span>{/if}
+        </div>
+    {/if}
     <section class="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950"
         data-slot="player-overlay" bind:this={playerSurface} aria-busy={metadataLoading || streamsLoading}>
-        {#if metadataLoading || streamsLoading || $pluginsLoading}
+        {#if metadataLoading || streamsLoading || $pluginsLoading || (metadata && !historyReady)}
             <div class="grid aspect-video place-items-center p-6 text-zinc-400" role="status">Загружаем источники…</div>
         {:else if metadata && !player}
             <p class="p-6 text-zinc-400">
@@ -486,12 +747,12 @@
         {:else if streamError}
             <div role="alert" class="space-y-2 p-6 text-red-200">
                 <p>Не удалось загрузить источники. {streamError}</p>
-                <button type="button" class="underline" on:click={() => loadStreams(player, metadata, media, season, episode)}>Повторить</button>
+                <button type="button" class="underline" on:click={retrySources}>Повторить</button>
             </div>
         {:else if source && player && metadata}
             {#key player.key + "/" + season + "/" + episode + "/" + source.url}
                 {#if source.kind === "embed"}
-                    <iframe bind:this={frame} on:load={onFrameLoad} class="aspect-video w-full border-0" title={mediaTitle(metadata) + " · " + source.label}
+                    <iframe bind:this={frame} on:load={onFrameLoad} on:error={() => failSource()} use:watchFrame={source.id} class="aspect-video w-full border-0" title={mediaTitle(metadata) + " · " + source.label}
                         src={source.url} use:bindPlayerFrame={{
                             pluginId: player.pluginId, url: source.url, episode,
                             onEpisodeChange: chooseEpisode, onFullscreenChange: handleFrameFullscreen, onPlaybackEvent: onFramePlayback,
@@ -502,8 +763,11 @@
                     {#await import("../lib/StreamVideo.svelte")}
                         <div class="grid aspect-video place-items-center p-6 text-zinc-400" role="status">Загружаем плеер…</div>
                     {:then component}
-                        <svelte:component this={component.default} bind:this={directPlayer} url={source.url} hls={source.kind === "hls"} autoplay={continuePlayback} {onEnded}
-                            title={mediaTitle(metadata)} onError={() => (playbackError = "Видео не удалось воспроизвести. Выберите другой источник.")} />
+                        <svelte:component this={component.default} bind:this={directPlayer} url={source.url} hls={source.kind === "hls"} autoplay={continuePlayback} {onEnded} {resumeAt} quality={preferences.quality}
+                            onTime={trackTime} onDuration={trackDuration} onPlaying={trackPlaying}
+                            enhancer={$videoEnhancers[0]?.provider} {enhancement} onEnhancementError={showEnhancementError}
+                            onQualityFallback={() => (fallbackNotice = "Плеер переключился на авто-качество из-за буферизации.")}
+                            title={mediaTitle(metadata)} onError={() => failSource()} />
                     {:catch reason}
                         <p role="alert" class="p-6 text-red-200">Не удалось открыть плеер. {errorText(reason)}</p>
                     {/await}
@@ -512,8 +776,20 @@
         {:else}
             <p class="p-6 text-zinc-400">Для этого тайтла нет доступного источника.</p>
         {/if}
+        {#if metadata && source && historyReady && !streamsLoading && (source.kind !== "embed" || kodikFrame)}
+            <SkipControls context={{ item: metadata, media, season, episode, voice: source.label, duration }} {position} {playing} {seek} />
+        {/if}
     </section>
-    {#if playbackError}<p role="alert" class="text-red-200">{playbackError}</p>{/if}
+    {#if source?.kind === "embed" && !kodikFrame && !streamsLoading}
+        <div class="flex flex-wrap items-center gap-2 text-sm text-zinc-400">
+            <span>Этот источник не передаёт позицию. Учёт времени вручную:</span>
+            <button type="button" class="rounded-lg border border-zinc-700 px-3 py-1.5" on:click={toggleManualTracking}>{manualTracking ? "Пауза учёта" : "Начать учёт"}</button>
+            <button type="button" class="rounded-lg border border-zinc-700 px-3 py-1.5" on:click={finishManualEpisode}>{media === "movie" ? "Фильм просмотрен" : "Серия просмотрена"}</button>
+        </div>
+    {/if}
+    {#if source?.kind === "embed" && sources.length > 1}<button type="button" class="text-sm text-accent hover:underline" on:click={() => failSource()}>Источник не работает · переключить</button>{/if}
+    {#if fallbackNotice}<p role="status" class="text-zinc-400 text-sm">{fallbackNotice}</p>{/if}
+    {#if playbackError}<p role="alert" class="text-red-200">{playbackError} <button type="button" class="underline" on:click={retrySources}>Повторить</button></p>{/if}
     {#if metadata?.description}<p class="whitespace-pre-line text-sm text-zinc-400">{metadata.description.replace(/<[^>]*>/g, "")}</p>{/if}
     {#if related.length}
         <section class="space-y-4" aria-label={media === "anime" ? "Связанные аниме" : "Связанные тайтлы"}>
@@ -540,3 +816,11 @@
         </section>
     {/if}
 </main>
+
+<style>
+    .episode-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(72px, 1fr)); gap: .5rem; }
+    @media (min-width: 1024px) { .episode-grid { grid-template-columns: repeat(12, minmax(0, 1fr)); } }
+    .episode-neutral { background: var(--lumio-card); border-color: var(--lumio-outline); }
+    .episode-watched { background: #14532d; color: #dcfce7; border-color: #22c55e; }
+    .episode-selected { outline: 2px solid var(--accent); outline-offset: 1px; }
+</style>

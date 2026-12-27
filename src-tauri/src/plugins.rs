@@ -1,17 +1,32 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use tauri::{Manager, State, Window, WindowBuilder, WindowUrl};
+use tauri::{State, Window};
 
 const ARCHIVE_LIMIT: u64 = 4 * 1024 * 1024;
 const ENTRY_LIMIT: u64 = 512 * 1024;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const APPROVED_PLUGINS: &str = include_str!("trusted_plugins.json");
+const LEGACY_PLUGINS: &str = include_str!("legacy_plugins.json");
+const BUNDLES: [(&str, &str); 3] = [("catalog", "kodik-player"), ("series-catalog", "series-player"), ("theme-ui", "theme-ui-fade")];
+
+fn current_hashes() -> Result<HashMap<String, String>, String> { serde_json::from_str(APPROVED_PLUGINS).map_err(message) }
+fn legacy_hashes() -> Result<HashMap<String, Vec<String>>, String> { serde_json::from_str(LEGACY_PLUGINS).map_err(message) }
+
+fn is_combined(info: &PluginInfo) -> bool {
+    let major = info.version.split('.').next().and_then(|part| part.parse::<u32>().ok()).unwrap_or(0);
+    match info.id.as_str() {
+        "catalog" | "series-catalog" => major >= 2,
+        "theme-ui" => major >= 3,
+        _ => false,
+    }
+}
+
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +43,16 @@ pub struct PluginInfo {
 #[derive(Default, Serialize, Deserialize)]
 struct PluginRegistry {
     plugins: HashMap<String, PluginInfo>,
+    #[serde(default)]
+    retired: HashSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingInstall {
+    previous: Option<PluginInfo>,
+    had_file: bool,
+    #[serde(default)]
+    retirement: Option<(String, bool)>,
 }
 
 pub struct PluginManager {
@@ -45,11 +70,13 @@ impl PluginManager {
         if plugins_dir.canonicalize().map_err(message)? != plugins_dir {
             return Err("Redirected plugin directory is not supported".into());
         }
-        Ok(Self {
+        let manager = Self {
             plugins_dir,
             registry_path: base_dir.join("plugins.json"),
             changes: Mutex::new(()),
-        })
+        };
+        manager.recover_installations()?;
+        Ok(manager)
     }
 
     fn load(&self) -> Result<PluginRegistry, String> {
@@ -73,6 +100,59 @@ impl PluginManager {
         Ok(path)
     }
 
+    fn pending_paths(&self, id: &str) -> Result<(PathBuf, PathBuf), String> {
+        self.path(id)?;
+        let journal = self.plugins_dir.join(format!("{id}.pending.json"));
+        let backup = self.plugins_dir.join(format!("{id}.rollback"));
+        regular_file_or_missing(&journal)?;
+        regular_file_or_missing(&backup)?;
+        Ok((journal, backup))
+    }
+
+    fn begin_install(&self, id: &str, previous: Option<PluginInfo>, bytes: Option<&[u8]>, retirement: Option<(String, bool)>) -> Result<(), String> {
+        let (journal, backup) = self.pending_paths(id)?;
+        if regular_file_or_missing(&journal)? { return Err("Не завершено предыдущее обновление.".into()); }
+        if let Some(bytes) = bytes { replace_file(&backup, bytes)?; }
+        let pending = PendingInstall { previous, had_file: bytes.is_some(), retirement };
+        replace_file(&journal, &serde_json::to_vec(&pending).map_err(message)?)
+    }
+
+    fn finish_install(&self, id: &str) -> Result<(), String> {
+        let (journal, backup) = self.pending_paths(id)?;
+        if regular_file_or_missing(&journal)? { fs::remove_file(journal).map_err(message)?; }
+        if regular_file_or_missing(&backup)? { let _ = fs::remove_file(backup); }
+        Ok(())
+    }
+
+    fn rollback_install(&self, id: &str) -> Result<Option<PluginInfo>, String> {
+        let (journal, backup) = self.pending_paths(id)?;
+        let mut registry = self.load()?;
+        if !regular_file_or_missing(&journal)? { return Ok(registry.plugins.get(id).cloned()); }
+        let pending: PendingInstall = serde_json::from_slice(&read_limited(&journal, ENTRY_LIMIT)?).map_err(message)?;
+        let path = self.path(id)?;
+        if pending.had_file { replace_file(&path, &read_limited(&backup, ARCHIVE_LIMIT)?)?; }
+        else if regular_file_or_missing(&path)? { fs::remove_file(path).map_err(message)?; }
+        if let Some(previous) = &pending.previous { registry.plugins.insert(id.to_string(), previous.clone()); }
+        else { registry.plugins.remove(id); }
+        if let Some((legacy, was_retired)) = pending.retirement {
+            if was_retired { registry.retired.insert(legacy); } else { registry.retired.remove(&legacy); }
+        }
+        self.save(&registry)?;
+        self.finish_install(id)?;
+        Ok(pending.previous)
+    }
+
+    fn recover_installations(&self) -> Result<(), String> {
+        for entry in fs::read_dir(&self.plugins_dir).map_err(message)? {
+            let entry = entry.map_err(message)?;
+            let name = entry.file_name();
+            if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".pending.json")) {
+                self.rollback_install(id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn approved_entry(&self, id: &str) -> Result<(PluginInfo, PluginEntryFiles), String> {
         let path = self.path(id)?;
         let (info, entry) = read_approved(&read_limited(&path, ARCHIVE_LIMIT)?)?;
@@ -87,9 +167,46 @@ impl PluginManager {
         self.approved_entry(id).map(|_| ())
     }
 
+    fn superseded(&self, registry: &PluginRegistry, id: &str) -> bool {
+        registry.retired.contains(id) || self.bundled_in(registry, id)
+    }
+
+    fn bundled_in(&self, registry: &PluginRegistry, id: &str) -> bool {
+        BUNDLES.iter().any(|(bundle, old)| {
+            if *old != id { return false; }
+            let Some(installed) = registry.plugins.get(*bundle) else { return false; };
+            self.approved_entry(bundle).is_ok_and(|(info, _)| info.sha256 == installed.sha256 && is_combined(&info))
+        })
+    }
+
+    fn confirm_install(&self, id: &str) -> Result<(), String> {
+        let (journal, _) = self.pending_paths(id)?;
+        if !regular_file_or_missing(&journal)? { return Ok(()); }
+        let mut registry = self.load()?;
+        if let Some((_, legacy)) = BUNDLES.iter().find(|(bundle, _)| *bundle == id) {
+            if self.bundled_in(&registry, legacy) {
+                registry.retired.insert((*legacy).to_string());
+                self.save(&registry)?;
+            }
+        }
+        self.finish_install(id)
+    }
+
+    fn effective_plugins(&self) -> Result<Vec<PluginInfo>, String> {
+        let registry = self.load()?;
+        let current = current_hashes()?;
+        let legacy = legacy_hashes()?;
+        let mut entries: Vec<_> = registry.plugins.values()
+            .filter(|plugin| (current.contains_key(&plugin.id) || legacy.contains_key(&plugin.id)) && !self.superseded(&registry, &plugin.id))
+            .cloned().collect();
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(entries)
+    }
+
     fn enabled_plugin(&self, id: &str) -> Result<(), String> {
         validate_id(id)?;
-        if self.load()?.plugins.get(id).is_some_and(|plugin| plugin.enabled) {
+        let registry = self.load()?;
+        if !self.superseded(&registry, id) && registry.plugins.get(id).is_some_and(|plugin| plugin.enabled) {
             Ok(())
         } else {
             Err("Plugin is not enabled".into())
@@ -101,7 +218,7 @@ fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn require_main(window: &Window) -> Result<(), String> {
+pub(crate) fn require_main(window: &Window) -> Result<(), String> {
     if window.label() == "main" { Ok(()) } else { Err("Only the Lumio window can manage plugins".into()) }
 }
 
@@ -164,12 +281,16 @@ struct Manifest {
     nsfw: bool,
     #[serde(default)]
     allowed_domains: Vec<String>,
+    #[serde(default)]
+    portal_script: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct PluginEntryFiles {
     index: String,
     style: Option<String>,
+    #[serde(skip_serializing)]
+    portal_script: Option<String>,
 }
 
 fn read_approved(bytes: &[u8]) -> Result<(PluginInfo, PluginEntryFiles), String> {
@@ -199,15 +320,16 @@ fn read_approved(bytes: &[u8]) -> Result<(PluginInfo, PluginEntryFiles), String>
         digest.update(normalized.as_bytes());
     }
     let digest = format!("{:x}", digest.finalize());
-    let approved: HashMap<String, String> = serde_json::from_str(APPROVED_PLUGINS).map_err(message)?;
-    if approved.get(&info.id) != Some(&digest) {
+    let approved = current_hashes()?;
+    let legacy = legacy_hashes()?;
+    if approved.get(&info.id) != Some(&digest) && !legacy.get(&info.id).is_some_and(|hashes| hashes.contains(&digest)) {
         return Err("Пакет не входит в эту сборку Lumio. Установите .plugg из соответствующего комплекта.".into());
     }
     let plugin = PluginInfo {
         id: info.id, name: info.name, version: info.version, enabled: true, nsfw: info.nsfw,
         sha256: digest, allowed_domains: info.allowed_domains,
     };
-    Ok((plugin, PluginEntryFiles { index, style }))
+    Ok((plugin, PluginEntryFiles { index, style, portal_script: info.portal_script }))
 }
 
 fn install_file(manager: &PluginManager, source: &Path) -> Result<PluginInfo, String> {
@@ -227,12 +349,35 @@ fn install_bytes(manager: &PluginManager, bytes: &[u8], expected: Option<(&str, 
     let previous = if regular_file_or_missing(&path)? {
         Some(read_limited(&path, ARCHIVE_LIMIT)?)
     } else { None };
-    if let Some(old) = registry.plugins.get(&info.id) { info.enabled = old.enabled; }
-    replace_file(&path, bytes)?;
-    registry.plugins.insert(info.id.clone(), info.clone());
-    if let Err(error) = manager.save(&registry) {
-        if let Some(previous) = previous { let _ = replace_file(&path, &previous); }
-        else { let _ = fs::remove_file(&path); }
+    let old = registry.plugins.get(&info.id).cloned();
+    if let Some(old) = &old {
+        if is_combined(old) && !is_combined(&info) {
+            return Err("Установлен объединённый пакет. Сначала удалите его для установки прежней версии.".into());
+        }
+        info.enabled = old.enabled;
+    }
+    let mut retirement = None;
+    if is_combined(&info) {
+        if let Some((_, legacy_id)) = BUNDLES.iter().find(|(bundle, _)| *bundle == info.id) {
+            let was_retired = registry.retired.contains(*legacy_id);
+            retirement = Some(((*legacy_id).to_string(), was_retired));
+            if !was_retired && registry.plugins.get(*legacy_id).is_some_and(|plugin| plugin.enabled) {
+                info.enabled = true;
+            }
+        }
+    }
+    if BUNDLES.iter().any(|(_, legacy)| *legacy == info.id) {
+        if manager.bundled_in(&registry, &info.id) { return Err("Плагин уже входит в объединённый пакет.".into()); }
+        let was_retired = registry.retired.remove(&info.id);
+        retirement = Some((info.id.clone(), was_retired));
+    }
+    manager.begin_install(&info.id, old, previous.as_deref(), retirement)?;
+    let result = replace_file(&path, bytes).and_then(|_| {
+        registry.plugins.insert(info.id.clone(), info.clone());
+        manager.save(&registry)
+    });
+    if let Err(error) = result {
+        manager.rollback_install(&info.id).map_err(|rollback| format!("{error}; rollback: {rollback}"))?;
         return Err(error);
     }
     Ok(info)
@@ -379,6 +524,20 @@ async fn catalog_package(source: &str, entry: &CatalogEntry) -> Result<Vec<u8>, 
 }
 
 #[tauri::command]
+pub fn confirm_plugin_install(window: Window, state: State<'_, PluginManager>, plugin_id: String) -> Result<(), String> {
+    require_main(&window)?;
+    let _guard = state.changes.lock().map_err(message)?;
+    state.confirm_install(&plugin_id)
+}
+
+#[tauri::command]
+pub fn rollback_plugin_install(window: Window, state: State<'_, PluginManager>, plugin_id: String) -> Result<Option<PluginInfo>, String> {
+    require_main(&window)?;
+    let _guard = state.changes.lock().map_err(message)?;
+    state.rollback_install(&plugin_id)
+}
+
+#[tauri::command]
 pub fn install_plugg(window: Window, state: State<'_, PluginManager>, path: String) -> Result<PluginInfo, String> {
     require_main(&window)?;
     install_file(&state, Path::new(&path))
@@ -392,7 +551,14 @@ pub fn import_plugins_folder_command(window: Window, state: State<'_, PluginMana
         let entry = entry.map_err(message)?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("plugg")) {
-            installed.push(install_file(&state, &path)?);
+            match install_file(&state, &path) {
+                Ok(plugin) => installed.push(plugin),
+                Err(error) => {
+                    let _guard = state.changes.lock().map_err(message)?;
+                    for plugin in &installed { state.rollback_install(&plugin.id)?; }
+                    return Err(error);
+                }
+            }
         }
     }
     Ok(installed)
@@ -401,11 +567,7 @@ pub fn import_plugins_folder_command(window: Window, state: State<'_, PluginMana
 #[tauri::command]
 pub fn list_plugins(window: Window, state: State<'_, PluginManager>) -> Result<Vec<PluginInfo>, String> {
     require_main(&window)?;
-    let approved: HashMap<String, String> = serde_json::from_str(APPROVED_PLUGINS).map_err(message)?;
-    let mut entries: Vec<_> = state.load()?.plugins.into_values()
-        .filter(|plugin| approved.contains_key(&plugin.id)).collect();
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(entries)
+    state.effective_plugins()
 }
 
 #[tauri::command]
@@ -414,6 +576,7 @@ pub fn toggle_plugin(window: Window, state: State<'_, PluginManager>, plugin_id:
     validate_id(&plugin_id)?;
     let _guard = state.changes.lock().map_err(message)?;
     let mut registry = state.load()?;
+    if state.superseded(&registry, &plugin_id) { return Err("Плагин входит в объединённый пакет.".into()); }
     let plugin = registry.plugins.get_mut(&plugin_id).ok_or("Plugin not installed")?;
     if enabled { state.approved_entry(&plugin_id)?; }
     plugin.enabled = enabled;
@@ -431,7 +594,7 @@ pub fn uninstall_plugg(window: Window, state: State<'_, PluginManager>, plugin_i
     state.save(&registry)
 }
 
-fn permitted_url(url: &reqwest::Url, domains: &[String]) -> bool {
+pub(crate) fn permitted_url(url: &reqwest::Url, domains: &[String]) -> bool {
     url.scheme() == "https" && url.username().is_empty() && url.password().is_none() &&
         url.host_str().is_some_and(|host| domains.iter().any(|domain| {
             !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
@@ -473,21 +636,18 @@ pub async fn plugin_fetch(
     String::from_utf8(text).map_err(message)
 }
 
-#[tauri::command]
-pub async fn plugin_open_url(window: Window, state: State<'_, PluginManager>, plugin_id: String, url: String) -> Result<(), String> {
-    require_main(&window)?;
-    state.enabled_plugin(&plugin_id)?;
-    let (info, _) = state.approved_entry(&plugin_id)?;
-    let url = reqwest::Url::parse(&url).map_err(message)?;
+pub(crate) fn portal_url(state: &PluginManager, plugin_id: &str, url: &str) -> Result<(reqwest::Url, Vec<String>, Option<String>), String> {
+    state.enabled_plugin(plugin_id)?;
+    let (info, entry) = state.approved_entry(plugin_id)?;
+    let url = reqwest::Url::parse(url).map_err(message)?;
     if !permitted_url(&url, &info.allowed_domains) { return Err("Plugin URL is not allowed".into()); }
-    let label = format!("portal-{plugin_id}");
-    let app = window.app_handle();
-    if let Some(portal) = app.get_window(&label) {
-        return portal.set_focus().map_err(message);
-    }
-    WindowBuilder::new(&app, label, WindowUrl::External(url))
-        .title(info.name).inner_size(1100.0, 700.0).build().map_err(message)?;
-    Ok(())
+    Ok((url, info.allowed_domains, entry.portal_script))
+}
+
+#[tauri::command]
+pub fn plugin_open_url(window: Window, state: State<'_, PluginManager>, plugin_id: String, url: String) -> Result<String, String> {
+    require_main(&window)?;
+    portal_url(&state, &plugin_id, &url).map(|(url, _, _)| url.to_string())
 }
 
 #[tauri::command]
@@ -545,6 +705,78 @@ mod plugin_boundary {
             modified.push(0);
             assert!(verify_catalog_hash(&modified, &entry.sha256).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_previous_install_and_recovers_interrupted_update() {
+        let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../_workspace/plugins/registry.json");
+        if !catalog.is_file() { return; }
+        let source = catalog.to_string_lossy().into_owned();
+        let entry = read_catalog(&source).await.unwrap().into_iter()
+            .find(|entry| entry.id == "catalog").unwrap();
+        let bytes = catalog_package(&source, &entry).await.unwrap();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "plugin-rollback-test-{}-{}", std::process::id(), TEMP_ID.fetch_add(1, Ordering::Relaxed)));
+        let manager = PluginManager::new(base.clone()).unwrap();
+        install_bytes(&manager, &bytes, None).unwrap();
+        assert!(manager.rollback_install(&entry.id).unwrap().is_none());
+        assert!(!manager.path(&entry.id).unwrap().exists());
+        let installed = install_bytes(&manager, &bytes, None).unwrap();
+        manager.finish_install(&entry.id).unwrap();
+        install_bytes(&manager, &bytes, None).unwrap();
+        drop(manager);
+        let reopened = PluginManager::new(base.clone()).unwrap();
+        let restored = reopened.load().unwrap().plugins.remove(&entry.id).unwrap();
+        assert_eq!(restored.sha256, installed.sha256);
+        assert!(reopened.approved_entry(&entry.id).is_ok());
+        assert!(!reopened.pending_paths(&entry.id).unwrap().0.exists());
+        drop(reopened);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bundle_hides_legacy_player_without_removing_its_settings_or_archive() {
+        let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../_workspace/plugins/registry.json");
+        if !catalog.is_file() { return; }
+        let source = catalog.to_string_lossy().into_owned();
+        let entry = read_catalog(&source).await.unwrap().into_iter().find(|entry| entry.id == "catalog").unwrap();
+        let bundle = catalog_package(&source, &entry).await.unwrap();
+        let backups = Path::new(env!("CARGO_MANIFEST_DIR")).join("../_workspace/backups");
+        if !backups.is_dir() { return; }
+        let Some(old) = fs::read_dir(backups).unwrap().filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("retired-plugins-"))
+            .find_map(|entry| fs::read(entry.path().join("kodik-player.plugg")).ok()
+                .filter(|bytes| read_approved(bytes).is_ok())) else { return; };
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "plugin-bundle-test-{}-{}", std::process::id(), TEMP_ID.fetch_add(1, Ordering::Relaxed)));
+        let manager = PluginManager::new(base.clone()).unwrap();
+        let player = install_bytes(&manager, &old, None).unwrap();
+        manager.finish_install(&player.id).unwrap();
+        assert_eq!(manager.effective_plugins().unwrap().len(), 1);
+        assert!(manager.enabled_plugin("kodik-player").is_ok());
+        let installed = install_bytes(&manager, &bundle, None).unwrap();
+        assert!(installed.enabled);
+        let visible = manager.effective_plugins().unwrap();
+        assert_eq!(visible.iter().map(|plugin| plugin.id.as_str()).collect::<Vec<_>>(), vec!["catalog"]);
+        assert!(manager.enabled_plugin("kodik-player").is_err());
+        assert_eq!(fs::read(manager.path("kodik-player").unwrap()).unwrap(), old);
+        manager.rollback_install("catalog").unwrap();
+        assert!(manager.enabled_plugin("kodik-player").is_ok());
+        assert_eq!(manager.effective_plugins().unwrap()[0].id, "kodik-player");
+        install_bytes(&manager, &bundle, None).unwrap();
+        manager.confirm_install("catalog").unwrap();
+        let mut registry = manager.load().unwrap();
+        assert!(registry.retired.contains("kodik-player"));
+        registry.plugins.remove("catalog");
+        manager.save(&registry).unwrap();
+        fs::remove_file(manager.path("catalog").unwrap()).unwrap();
+        assert!(manager.effective_plugins().unwrap().is_empty());
+        assert_eq!(fs::read(manager.path("kodik-player").unwrap()).unwrap(), old);
+        install_bytes(&manager, &old, None).unwrap();
+        manager.confirm_install("kodik-player").unwrap();
+        assert!(manager.enabled_plugin("kodik-player").is_ok());
+        drop(manager);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

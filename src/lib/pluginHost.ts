@@ -1,3 +1,4 @@
+import { cachedLoad } from "./localCache";
 import { invoke } from "@tauri-apps/api/tauri";
 import { localLibrary } from "./localLibrary.js";
 import { derived, get, writable } from "svelte/store";
@@ -77,6 +78,7 @@ interface LibraryProvider {
     list(): Promise<LibraryRecord[]>;
     upsert(fields: Partial<LibraryRecord>): Promise<LibraryRecord>;
     remove(id: string): Promise<unknown>;
+    bulkUpdate?(ids: string[], changes: Partial<LibraryRecord>, remove?: boolean): Promise<number>;
     importJson?(text: string): Promise<{ added: number; updated: number; skipped: number; total: number }>;
     exportJson?(): Promise<string>;
     getFiltered(filter: { status?: LibraryStatus; search?: string }): Promise<LibraryRecord[]>;
@@ -92,6 +94,7 @@ export interface PluginPage {
     pluginId: string;
     title: string;
     badge?: string;
+    url?: string;
     action?: () => void | Promise<void>;
     render?: SettingsRenderer;
 }
@@ -110,6 +113,21 @@ type IntentHandler = (payload: unknown) => void | Promise<void>;
 type PlayerMessageHandler = (data: Record<string, unknown>) => void;
 type Phase = "activating" | "active" | "disposed";
 
+export interface SourceRating { source: string; score: number | null; }
+export interface RatingProvider { getRatings(item: MediaItem): Promise<SourceRating[]>; }
+export type SkipKind = "op" | "ed" | "recap";
+export interface SkipMarker { kind: SkipKind; start: number; end: number; }
+export interface SkipContext { item: MediaItem; media: MediaItem["type"]; season: number; episode: number; voice: string; duration: number; }
+export interface SkipProvider {
+    getMarkers(context: SkipContext): Promise<SkipMarker[]>;
+    saveMarkers(context: SkipContext, markers: SkipMarker[]): Promise<void>;
+    resetMarkers(context: SkipContext): Promise<void>;
+}
+export type EnhancementMode = "off" | "light" | "high";
+export interface VideoEnhancer {
+    attach(video: HTMLVideoElement, mode: Exclude<EnhancementMode, "off">, onError: (reason: string) => void): Cleanup;
+}
+
 interface Runtime {
     plugin: InstalledPlugin;
     phase: Phase;
@@ -120,6 +138,9 @@ interface Runtime {
     library?: LibraryProvider;
     ai?: AiProvider;
     progress?: PlayerProgress;
+    ratings?: RatingProvider;
+    skips?: SkipProvider;
+    enhancer?: VideoEnhancer;
     reaction?: unknown;
     subtitles?: unknown;
     nsfw?: unknown;
@@ -151,6 +172,7 @@ export function publishPlayerPresence(value: PlayerPresence | null) { playerPres
 
 const instances = new Map<string, Runtime>();
 const activeRuntimes = writable<Runtime[]>([]);
+export const embeddedPluginUrls = writable<Record<string, string>>({});
 export const pluginErrors = writable<Record<string, string>>({});
 export const pluginsLoading = writable(true);
 
@@ -189,7 +211,12 @@ function applyRegisteredTheme() {
 
 function publish() {
     applyRegisteredTheme();
-    activeRuntimes.set([...instances.values()].sort((a, b) => a.plugin.id.localeCompare(b.plugin.id)));
+    const merged = new Set<string>();
+    if (instances.get("catalog")?.streams.has("anime")) merged.add("kodik-player");
+    if (instances.get("series-catalog")?.streams.has("series")) merged.add("series-player");
+    if (Number(instances.get("theme-ui")?.plugin.version.split(".")[0]) >= 3) merged.add("theme-ui-fade");
+    activeRuntimes.set([...instances.values()].filter((runtime) => !merged.has(runtime.plugin.id))
+        .sort((a, b) => a.plugin.id.localeCompare(b.plugin.id)));
 }
 
 function entry<T>(runtime: Runtime, scope: ProviderScope, provider: T): ProviderEntry<T> {
@@ -215,6 +242,9 @@ export const feedProviders = derived(activeRuntimes, (runtimes) =>
     runtimes.flatMap((runtime) => typeof runtime.ai?.generateFeed === "function"
         ? [entry(runtime, "other", runtime.ai)] : [])
 );
+export const ratingProviders = derived(activeRuntimes, (runtimes) => runtimes.flatMap((runtime) => runtime.ratings ? [entry(runtime, "other", runtime.ratings)] : []));
+export const skipProviders = derived(activeRuntimes, (runtimes) => runtimes.flatMap((runtime) => runtime.skips ? [entry(runtime, "other", runtime.skips)] : []));
+export const videoEnhancers = derived(activeRuntimes, (runtimes) => runtimes.flatMap((runtime) => runtime.enhancer ? [entry(runtime, "other", runtime.enhancer)] : []));
 export const pluginPages = derived(activeRuntimes, (runtimes) => runtimes.flatMap((runtime) => [...runtime.pages.values()]));
 export const pluginSettings = derived(activeRuntimes, (runtimes) => Object.fromEntries(
     runtimes.flatMap((runtime) => runtime.settings ? [[runtime.plugin.id, runtime.settings] as const] : [])
@@ -256,6 +286,7 @@ function dispose(runtime: Runtime) {
     }
     runtime.messages.clear();
     runtime.style?.remove();
+    embeddedPluginUrls.update((urls) => { const next = { ...urls }; delete next[runtime.plugin.id]; return next; });
 }
 
 function deactivate(id: string) {
@@ -271,8 +302,10 @@ function ensureAvailable(runtime: Runtime) {
     if (runtime.phase === "disposed") throw new Error("Плагин отключён: " + runtime.plugin.name);
 }
 
+export function isKodikPlugin(id?: string) { return id === "kodik-player" || id === "catalog"; }
+
 function scopeFor(id: string): ProviderScope {
-    if (id === "catalog" || id === "kodik-player") return "anime";
+    if (isKodikPlugin(id)) return "anime";
     if (id === "series-catalog" || id === "series-player") return "series";
     return "other";
 }
@@ -310,6 +343,18 @@ function createPluginApi(runtime: Runtime) {
         },
         registerAiProvider(provider: AiProvider) { register(() => { runtime.ai = provider; }); },
         registerLibraryProvider(provider: LibraryProvider) { register(() => { runtime.library = provider; }); },
+        registerRatingProvider(provider: RatingProvider) { register(() => { runtime.ratings = provider; }); },
+        registerSkipProvider(provider: SkipProvider) { register(() => { runtime.skips = provider; }); },
+        registerVideoEnhancer(provider: VideoEnhancer) {
+            register(() => {
+                runtime.enhancer = {
+                    attach(video, mode, onError) {
+                        ensureAvailable(runtime);
+                        return track(runtime, provider.attach(video, mode, onError));
+                    },
+                };
+            });
+        },
         registerPlayerProgress(provider: PlayerProgress) { register(() => { runtime.progress = provider; }); },
         registerReactionProvider(provider: unknown) { register(() => { runtime.reaction = provider; }); },
         registerSubtitleProvider(provider: unknown) { register(() => { runtime.subtitles = provider; }); },
@@ -321,6 +366,11 @@ function createPluginApi(runtime: Runtime) {
                 pluginId: id, url, method: options.method || "GET", headers: options.headers || null, body,
             });
             return { ok: true, status: 200, text: async () => text, json: async () => JSON.parse(text) };
+        },
+        cached<T>(key: string, ttl: number, load: () => Promise<T>) {
+            ensureAvailable(runtime);
+            if (!key || key.length > 512 || !Number.isFinite(ttl) || ttl < 0) throw new Error("Некорректный ключ кэша.");
+            return cachedLoad("plugin:" + id + ":" + key, () => { ensureAvailable(runtime); return load(); }, Math.min(ttl, 7 * 86400000));
         },
         storage: {
             async get(pluginId: string, key: string) {
@@ -336,6 +386,20 @@ function createPluginApi(runtime: Runtime) {
                 if (pluginId !== id) throw new Error("Чужое хранилище недоступно.");
                 localStorage.setItem("plugin:" + pluginId + ":" + key, JSON.stringify(value));
             },
+        },
+        getLegacyThemePreferences() {
+            ensureAvailable(runtime);
+            if (id !== "theme-ui") throw new Error("Миграция темы недоступна.");
+            const read = (key: string) => {
+                try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null; } catch { return null; }
+            };
+            return {
+                preferred: localStorage.getItem(themePreferenceKey),
+                static: read("plugin:theme-ui:theme-presets-v1"),
+                fade: read("plugin:theme-ui-fade:theme-presets-v1"),
+                oldAccent: read("plugin:theme-ui:theme-accent"),
+                oldBackground: read("plugin:theme-ui:theme-bg"),
+            };
         },
         subscribePlayerPresence(handler: (value: PlayerPresence | null) => void) {
             ensureAvailable(runtime);
@@ -392,7 +456,13 @@ function createPluginApi(runtime: Runtime) {
         setLayoutConfig(pageId: string, config: unknown) {
             register(() => runtime.layouts.set(pageId, config));
         },
-        openUrl(url: string) { return command("plugin_open_url", { pluginId: id, url }); },
+        async openUrl(url: string) {
+            const approved = await command<string>("plugin_open_url", { pluginId: id, url });
+            ensureAvailable(runtime);
+            embeddedPluginUrls.update((urls) => ({ ...urls, [id]: approved }));
+            const page = [...runtime.pages.values()].find((item) => item.action);
+            if (page) window.location.hash = "#/plugin/" + encodeURIComponent(id) + "/" + encodeURIComponent(page.id);
+        },
         onPlayerMessage(handler: PlayerMessageHandler): Cleanup {
             ensureAvailable(runtime);
             runtime.messages.add(handler);
@@ -410,7 +480,8 @@ function createPluginApi(runtime: Runtime) {
 }
 
 export async function dispatchIntent(role: string, payload: unknown, pluginId: string): Promise<boolean> {
-    const handler = instances.get(pluginId)?.intents.get(role);
+    const replacement: Record<string, string> = { "kodik-player": "catalog", "series-player": "series-catalog", "theme-ui-fade": "theme-ui" };
+    const handler = (instances.get(pluginId) ?? instances.get(replacement[pluginId]))?.intents.get(role);
     if (!handler) return false;
     await handler(payload);
     return true;
@@ -442,7 +513,15 @@ async function loadApprovedScript(index: string, api: ReturnType<typeof createPl
         URL.revokeObjectURL(url);
     }
     if (!setup) throw new Error("Скрипт плагина не зарегистрирован.");
-    await setup(api);
+    let timer: number | undefined;
+    try {
+        await Promise.race([
+            Promise.resolve().then(() => setup!(api)),
+            new Promise<never>((_, reject) => {
+                timer = window.setTimeout(() => reject(new Error("Плагин не завершил запуск вовремя.")), 45000);
+            }),
+        ]);
+    } finally { window.clearTimeout(timer); }
 }
 
 async function startPlugin(plugin: InstalledPlugin, selectTheme: boolean) {
@@ -486,6 +565,13 @@ export function listPlugins() {
     return safeInvoke<InstalledPlugin[]>("list_plugins");
 }
 
+async function reconcileInstalled() {
+    const plugins = await listPlugins();
+    const enabled = new Set(plugins.filter((plugin) => plugin.enabled).map((plugin) => plugin.id));
+    for (const id of instances.keys()) if (!enabled.has(id)) deactivate(id);
+    return plugins;
+}
+
 async function startMissing(plugins: InstalledPlugin[], selectTheme = false) {
     const failures: string[] = [];
     for (const plugin of plugins) {
@@ -502,10 +588,7 @@ async function startMissing(plugins: InstalledPlugin[], selectTheme = false) {
 export function activateEnabledPlugins() {
     return runPluginOperation(async () => {
         try {
-            const plugins = await listPlugins();
-            const enabled = new Set(plugins.filter((plugin) => plugin.enabled).map((plugin) => plugin.id));
-            for (const id of instances.keys()) if (!enabled.has(id)) deactivate(id);
-            await startMissing(plugins);
+            await startMissing(await reconcileInstalled());
         } finally {
             pluginsLoading.set(false);
         }
@@ -534,33 +617,51 @@ export function loadPluginCatalog(source: string) {
     return safeInvoke<PluginCatalogEntry[]>("load_plugin_catalog", { source });
 }
 
+async function activateInstall(plugin: InstalledPlugin) {
+    deactivate(plugin.id);
+    try {
+        await startMissing([plugin], true);
+        await safeInvoke("confirm_plugin_install", { pluginId: plugin.id });
+    } catch (reason) {
+        deactivate(plugin.id);
+        let previous: InstalledPlugin | null;
+        try {
+            previous = await safeInvoke<InstalledPlugin | null>("rollback_plugin_install", { pluginId: plugin.id });
+            if (previous?.enabled) await startMissing([previous]);
+            // Legacy halves may become effective again after rolling back a bundle.
+            await startMissing(await reconcileInstalled());
+        } catch (rollback) {
+            throw new Error("Обновление не удалось. Восстановление требует внимания. " + errorText(reason) + " / " + errorText(rollback));
+        }
+        throw new Error("Установка отменена, прежнее состояние восстановлено. " + errorText(reason));
+    }
+    await reconcileInstalled();
+    return plugin;
+}
+
 export function installCatalogPlugin(source: string, entry: PluginCatalogEntry) {
     return runPluginOperation(async () => {
         const plugin = await safeInvoke<InstalledPlugin>("install_catalog_plugin", { source, pluginId: entry.id, sha256: entry.sha256 });
-        deactivate(plugin.id);
-        await startMissing([plugin], true);
-        return plugin;
+        return activateInstall(plugin);
     });
 }
 
 export function installPlugg(path: string) {
     return runPluginOperation(async () => {
         const plugin = await safeInvoke<InstalledPlugin>("install_plugg", { path });
-        deactivate(plugin.id);
-        try {
-            await startMissing([plugin], true);
-        } catch (error) {
-            throw new Error("Пакет установлен, но не запустился. " + errorText(error));
-        }
-        return plugin;
+        return activateInstall(plugin);
     });
 }
 
 export function importPluginsFolder(path: string) {
     return runPluginOperation(async () => {
         const plugins = await safeInvoke<InstalledPlugin[]>("import_plugins_folder_command", { path });
-        for (const plugin of plugins) deactivate(plugin.id);
-        await startMissing(plugins);
+        const failures: string[] = [];
+        for (const plugin of plugins) {
+            try { await activateInstall(plugin); }
+            catch (error) { failures.push(plugin.name + ": " + errorText(error)); }
+        }
+        if (failures.length) throw new Error(failures.join("\n"));
         return plugins;
     });
 }
@@ -581,6 +682,7 @@ export function uninstallPlugg(pluginId: string) {
         await safeInvoke("uninstall_plugg", { pluginId });
         deactivate(pluginId);
         clearError(pluginId);
+        await startMissing(await reconcileInstalled());
     });
 }
 
@@ -609,7 +711,7 @@ function iframeFullscreen(data: Record<string, unknown>): boolean | undefined {
 }
 
 export type FramePlaybackEvent = { type: "play" | "pause" | "ended" } |
-    { type: "time" | "duration"; seconds: number };
+    { type: "time"; seconds: number; duration?: number } | { type: "duration"; seconds: number };
 
 export function sendKodikCommand(frame: HTMLIFrameElement, method: "play" | "pause" | "seek", seconds?: number) {
     const url = httpsUrl(frame.src);
@@ -622,10 +724,18 @@ function kodikPlaybackEvent(data: Record<string, unknown>): FramePlaybackEvent |
     if (event === "kodik_player_play" || event === "kodik_player_video_started") return { type: "play" };
     if (event === "kodik_player_pause") return { type: "pause" };
     if (event === "kodik_player_video_ended") return { type: "ended" };
-    const seconds = Number(data.value ?? data.timecode ?? data.seconds);
+    const value = data.value && typeof data.value === "object" ? data.value as Record<string, unknown> : {};
+    const duration = Number(value.duration ?? data.duration);
+    const raw = typeof data.value === "number" || typeof data.value === "string" ? data.value : undefined;
+    if (event === "kodik_player_duration_update" || event === "kodik_player_duration") {
+        const seconds = Number(raw ?? duration);
+        if (Number.isFinite(seconds) && seconds > 0) return { type: "duration", seconds };
+    }
+    const seconds = Number(raw ?? value.time ?? value.currentTime ?? value.seconds ?? data.timecode ?? data.seconds);
     if (!Number.isFinite(seconds) || seconds < 0) return;
-    if (event === "kodik_player_time_update" || event === "kodik_player_time" || event === "kodik_player_seek") return { type: "time", seconds };
-    if (event === "kodik_player_duration_update") return { type: "duration", seconds };
+    if (event === "kodik_player_time_update" || event === "kodik_player_time" || event === "kodik_player_seek") {
+        return { type: "time", seconds, duration: Number.isFinite(duration) && duration > 0 ? duration : undefined };
+    }
 }
 
 interface PlayerFrameBinding {
@@ -656,7 +766,7 @@ export function bindPlayerFrame(frame: HTMLIFrameElement, binding: PlayerFrameBi
                 fullscreen = next;
                 onFullscreenChange?.(next, frame);
             }
-            if (pluginId === "kodik-player") {
+            if (isKodikPlugin(pluginId)) {
                 const playback = kodikPlaybackEvent(data);
                 if (playback?.type === "ended") {
                     if (!ended) onPlaybackEvent?.(playback);

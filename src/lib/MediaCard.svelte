@@ -1,10 +1,12 @@
 <script lang="ts">
     import { mediaTitle, type MediaItem } from "./media";
+    import RatingBadge from "./RatingBadge.svelte";
     import Poster from "./Poster.svelte";
 
     export let item: MediaItem;
     export let href: string;
     export let note = "";
+    export let progress = 0;
 
     $: title = mediaTitle(item);
 </script>
@@ -19,6 +21,12 @@
         {#if item.year || item.score}
             <p class="text-xs text-zinc-400">{[item.year, item.score].filter(Boolean).join(" · ")}</p>
         {/if}
+        <RatingBadge {item} />
         {#if note}<p class="break-words text-xs text-zinc-400">{note}</p>{/if}
+        {#if progress > 0}
+            <div class="h-1.5 overflow-hidden rounded-full bg-zinc-800" role="progressbar" aria-label="Прогресс серии" aria-valuenow={Math.round(Math.min(1, progress) * 100)} aria-valuemin={0} aria-valuemax={100}>
+                <div class="h-full rounded-full bg-accent" style:width={Math.min(1, progress) * 100 + "%"}></div>
+            </div>
+        {/if}
     </div>
 </a>

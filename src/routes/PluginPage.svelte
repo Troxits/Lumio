@@ -1,5 +1,6 @@
 <script lang="ts">
-    import { pluginPages, pluginsLoading } from "../lib/pluginHost";
+    import { pluginPages, pluginsLoading, embeddedPluginUrls } from "../lib/pluginHost";
+    import EmbeddedPortal from "../lib/EmbeddedPortal.svelte";
     import { errorText } from "../lib/media";
 
     export let params: { pluginId?: string; pageId?: string } | null = null;
@@ -7,6 +8,7 @@
     let error = "";
 
     $: page = $pluginPages.find((item) => item.pluginId === params?.pluginId && item.id === params?.pageId);
+    $: embeddedUrl = page?.url || (page ? $embeddedPluginUrls[page.pluginId] : undefined);
     $: if (params) {
         error = "";
     }
@@ -30,10 +32,19 @@
     }
 </script>
 
-<main class="mx-auto max-w-3xl space-y-4 p-4 sm:p-8">
+{#if page?.pluginId === "hentai-hub" && embeddedUrl}
+    {#key page.pluginId + ":" + embeddedUrl}
+        <EmbeddedPortal pluginId={page.pluginId} url={embeddedUrl} fullWindow />
+    {/key}
+{:else}
+<main class={embeddedUrl ? "mx-auto max-w-screen-xl space-y-4 p-4 sm:px-8 sm:py-4" : "mx-auto max-w-3xl space-y-4 p-4 sm:p-8"}>
     {#if page}
         <h1 class="text-2xl font-bold">{page.title}</h1>
-        {#if page.render}
+        {#if embeddedUrl}
+            {#key page.pluginId + ":" + embeddedUrl}
+                <EmbeddedPortal pluginId={page.pluginId} url={embeddedUrl} />
+            {/key}
+        {:else if page.render}
             {#key page.render}<div use:mountPage={page.render}></div>{/key}
         {:else}
         {#if page.badge}<p class="text-sm text-zinc-400">{page.badge}</p>{/if}
@@ -51,3 +62,4 @@
         <a class="text-accent underline" href="#/plugins">К плагинам</a>
     {/if}
 </main>
+{/if}

@@ -251,6 +251,24 @@ async function removeRecord(id) {
   });
 }
 
+async function bulkUpdate(ids, changes, remove = false) {
+  const selected = new Set(ids.map(String));
+  return changeLibrary((snapshot) => {
+    if (remove) {
+      const before = snapshot.records.length;
+      snapshot.records = snapshot.records.filter((record) => !selected.has(record.id));
+      return before - snapshot.records.length;
+    }
+    let count = 0;
+    snapshot.records = snapshot.records.map((record) => {
+      if (!selected.has(record.id)) return record;
+      count++;
+      return normalizeRecord({ ...record, ...changes, id: record.id, updated_at: Math.max(Date.now(), Number(record.updated_at || 0) + 1) });
+    });
+    return count;
+  });
+}
+
 async function getFilteredRecords(filter = {}) {
   const records = await loadRecords();
   const search = string(filter?.search).toLowerCase();
@@ -313,6 +331,7 @@ export const localLibrary = {
   list: loadRecords,
   upsert: upsertRecord,
   remove: removeRecord,
+  bulkUpdate,
   getFiltered: getFilteredRecords,
   importJson: importRecords,
   exportJson: exportRecords,

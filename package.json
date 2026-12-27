@@ -1,7 +1,7 @@
 {
     "name": "lumio",
     "private": true,
-    "version": "0.3.0",
+    "version": "0.3.1",
     "author": "Troxits",
     "type": "module",
     "scripts": {

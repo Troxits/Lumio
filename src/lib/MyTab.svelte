@@ -4,11 +4,22 @@
     import MediaCard from "./MediaCard.svelte";
     import ContentSwitch from "./ContentSwitch.svelte";
     import { activeLibrary, pluginsLoading } from "./pluginHost";
+    import { playbackHistory, recordsForTitle, type PlaybackRecord } from "./playbackHistory";
     import { recentTitles } from "./recentTitles";
     import { errorText, matchesContent, watchPath, type ContentFilter, type LibraryRecord } from "./media";
 
     let content: ContentFilter = "all";
     const history = recentTitles();
+    let progress: PlaybackRecord[] = [];
+    void playbackHistory().then((items) => { progress = items; });
+    function latest(item: LibraryRecord | typeof history[number], records: PlaybackRecord[]) {
+        return recordsForTitle(records, item).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    }
+    function progressNote(record?: PlaybackRecord) {
+        if (!record) return "";
+        return (record.media === "movie" ? "" : "Серия " + record.episode + " · ") +
+            (record.completed ? "Просмотрено" : Math.floor(record.position / 60) + " мин");
+    }
     let visibleCount = 18;
     let libraryRequestId = 0;
     let watching: LibraryRecord[] = [];
@@ -58,7 +69,8 @@
         {:else if visibleWatching.length}
             <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
                 {#each visibleWatching as item (String(item.id))}
-                    <MediaCard {item} href={watchPath(item)} />
+                    {@const last = latest(item, progress)}
+                    <MediaCard {item} href={watchPath(item)} note={progressNote(last)} progress={last?.duration ? last.position / last.duration : 0} />
                 {/each}
             </div>
         {:else}
@@ -72,7 +84,8 @@
         {#if visibleItems.length}
             <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
                 {#each visibleItems.slice(0, visibleCount) as item (String(item.id))}
-                    <MediaCard {item} href={watchPath(item, "other", item.catalogKey)} />
+                    {@const last = latest(item, progress)}
+                    <MediaCard {item} href={watchPath(item, "other", item.catalogKey)} note={progressNote(last)} progress={last?.duration ? last.position / last.duration : 0} />
                 {/each}
             </div>
             {#if visibleItems.length > visibleCount}

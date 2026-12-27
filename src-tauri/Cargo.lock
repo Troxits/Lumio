@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "lumio"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "reqwest",
@@ -1819,6 +1819,8 @@ dependencies = [
  "tokio",
  "tower-http",
  "urlencoding",
+ "webview2-com",
+ "windows 0.39.0",
  "zip",
 ]
 

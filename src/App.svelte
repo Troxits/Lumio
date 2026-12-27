@@ -7,8 +7,9 @@
     import Plugins from "./routes/Plugins.svelte";
     import PluginCatalog from "./routes/PluginCatalog.svelte";
     import Library from "./routes/Library.svelte";
+    import Profile from "./routes/Profile.svelte";
     import PluginPage from "./routes/PluginPage.svelte";
-    import { activateEnabledPlugins, pluginPages } from "./lib/pluginHost";
+    import { activateEnabledPlugins, pluginPages, embeddedPluginUrls } from "./lib/pluginHost";
     import { errorText } from "./lib/media";
 
     const navigation = [
@@ -22,6 +23,7 @@
         "/watch/:id/:index": Player,
         "/my-tab": MyTab,
         "/library": Library,
+        "/profile": Profile,
         "/plugins": Plugins,
         "/plugins/catalog": PluginCatalog,
         "/plugin/:pluginId/:pageId": PluginPage,
@@ -31,6 +33,9 @@
     let startupError = "";
     let moreOpen = false;
     $: extraPages = $pluginPages;
+    $: fullPortal = extraPages.some((page) => page.pluginId === "hentai-hub" &&
+        $location === pluginPath(page) && Boolean(page.url || $embeddedPluginUrls[page.pluginId]));
+    $: if (fullPortal) moreOpen = false;
 
     function pluginPath(page: { pluginId: string; id: string }): string {
         if (page.pluginId === "series-catalog" && page.id === "series-catalog-home") return "/?catalog=series-catalog";
@@ -44,6 +49,7 @@
 
 <svelte:window on:keydown={(event) => { if (event.key === "Escape") moreOpen = false; }} />
 
+{#if !fullPortal}
 <header class="border-b-2 lumio-surface-card">
     <nav aria-label="Основная навигация" class="mx-auto flex max-w-screen-xl flex-wrap items-center gap-2 px-4 py-3 sm:px-8">
         <span class="mr-3 font-bold">Lumio</span>
@@ -60,6 +66,15 @@
                 Ещё ▾
             </button>
         {/if}
+        <a href="#/profile" aria-label="Профиль" title="Профиль" aria-current={$location === "/profile" ? "page" : undefined}
+            on:click={() => (moreOpen = false)}
+            class="ml-auto grid h-10 w-10 shrink-0 place-items-center rounded-lg lumio-nav-button">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="8" r="3.5" />
+                <path d="M4.5 20c0-4.1 3.3-7 7.5-7s7.5 2.9 7.5 7" />
+            </svg>
+        </a>
     </nav>
     {#if extraPages.length}
         <nav id="plugin-nav" aria-label="Страницы плагинов" hidden={!moreOpen}
@@ -74,8 +89,9 @@
         </nav>
     {/if}
 </header>
+{/if}
 
-{#if startupError}
+{#if startupError && !fullPortal}
     <p role="alert" class="whitespace-pre-line bg-red-950 px-4 py-3 text-red-200">
         Не удалось запустить плагины. {startupError}
         <button type="button" class="ml-2 underline" on:click={() => (startupError = "")}>Скрыть</button>

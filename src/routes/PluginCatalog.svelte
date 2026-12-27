@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount, tick } from "svelte";
+    import { cachedLoad } from "../lib/localCache";
     import PluginCategoryIcon from "../lib/PluginCategoryIcon.svelte";
     import { open } from "@tauri-apps/api/dialog";
     import {
@@ -20,6 +21,7 @@
     let loadingInstalled = true;
     let installedRequest = 0;
     let registryError = "";
+    let cachedRegistry = false;
     let loadingRegistry = false;
     let registryRequest = 0;
     let disposed = false;
@@ -72,17 +74,18 @@
         return "Прочее";
     }
 
-    async function loadRegistry(source = registrySource) {
+    async function loadRegistry(source = registrySource, force = true) {
         if (busy || disposed) return;
         const request = ++registryRequest;
         registrySource = source.trim();
         loadingRegistry = true;
         registryError = "";
+        cachedRegistry = false;
         registryLoaded = false;
         registry = [];
         loadedSource = "";
         try {
-            const entries = await loadPluginCatalog(source.trim());
+            const entries = await cachedLoad("registry:" + source.trim(), () => loadPluginCatalog(source.trim()), 5 * 60 * 1000, force, () => { if (request === registryRequest) cachedRegistry = true; });
             if (request !== registryRequest || disposed) return;
             registry = entries;
             loadedSource = source.trim();
@@ -259,7 +262,7 @@
 
     onMount(() => {
         void refresh();
-        void loadRegistry();
+        void loadRegistry(registrySource, false);
         return () => { disposed = true; registryRequest++; installedRequest++; };
     });
 </script>
@@ -352,7 +355,7 @@
         {:else if registryLoaded}
             <div class="results-heading">
                 <h2>Доступные плагины</h2>
-                <span aria-live="polite">{visible.length} из {registry.length}</span>
+                <span aria-live="polite">{cachedRegistry ? "Локальный кэш · " : ""}{visible.length} из {registry.length}</span>
             </div>
             {#if !visible.length}
                 <div class="empty-state lumio-surface-card">

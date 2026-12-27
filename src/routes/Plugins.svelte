@@ -10,9 +10,9 @@
 
     let plugins: Awaited<ReturnType<typeof listPlugins>> = [];
     const categories = [
-        { title: "Аниме", ids: ["catalog", "kodik-player", "anilist-sync", "hentai-hub"] },
+        { title: "Аниме", ids: ["catalog", "kodik-player", "anilist-sync", "hentai-hub", "rating-aggregator"] },
         { title: "Сериалы", ids: ["series-catalog", "series-player"] },
-        { title: "Общие / Инструменты", ids: ["local-db", "discord-rpc", "release-tracker"] },
+        { title: "Общие / Инструменты", ids: ["local-db", "discord-rpc", "release-tracker", "skip-markers", "video-upscaler"] },
         { title: "Темы и UI", ids: ["theme-ui", "theme-ui-fade"] },
     ];
     const categorized = new Set(categories.flatMap((category) => category.ids));

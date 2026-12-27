@@ -79,6 +79,7 @@ export interface PlaybackRequest {
     metadata: MediaItem;
     season: number;
     episode: number;
+    forceRefresh?: boolean;
 }
 
 export const libraryStatuses = [
@@ -116,7 +117,7 @@ export function providerScope(media: MediaType): ProviderScope {
 }
 
 export function watchPath(item: MediaItem, fallback: MediaType = "other", catalog?: string): string {
-    const query = new URLSearchParams({ media: mediaType(item, fallback) });
+    const query = new URLSearchParams({ media: mediaType(item, fallback), resume: "1" });
     if (catalog) query.set("catalog", catalog);
     return "#/watch/" + encodeURIComponent(String(item.id)) + "/1?" + query;
 }
